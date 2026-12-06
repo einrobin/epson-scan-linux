@@ -42,6 +42,18 @@ enum Cmd {
     /// Scan document(s).
     Scan(ScanArgs),
     /// Clean the paper path: insert the cleaning sheet, the scanner feeds it through (~30 s).
+    /// Diagnostics: print scanner events (button presses) and status changes.
+    #[command(hide = true)]
+    Watch {
+        #[arg(long, default_value_t = 60)]
+        secs: u64,
+        /// Leave control mode (FIN) after arming the panel, and don't poll STAT.
+        #[arg(long)]
+        idle: bool,
+        /// Only open the connection and listen; send no commands at all.
+        #[arg(long)]
+        raw: bool,
+    },
     Clean {
         /// Seconds to wait for the cleaning sheet to be inserted.
         #[arg(long, default_value_t = 60)]
@@ -93,6 +105,10 @@ struct ScanArgs {
     /// Seconds to wait for a document to be inserted.
     #[arg(long, default_value_t = 60)]
     wait: u64,
+    /// Start each sheet with the scanner's button instead of right away.
+    /// With -n/--batch, finishes when the button is not pressed within --wait seconds.
+    #[arg(short, long)]
+    button: bool,
     /// Debug: save the raw image stream of each page into this directory.
     #[arg(long, value_name = "DIR", hide = true)]
     dump_raw: Option<PathBuf>,
@@ -179,6 +195,62 @@ fn main() -> Result<()> {
             println!("Derived geometry: {:?}", s.geometry);
         }
         Cmd::Scan(a) => scan(&cli, a)?,
+        Cmd::Watch { secs, idle, raw } => {
+            if *raw {
+                let mut t = es60w::connect(&connection(&cli))?;
+                println!(
+                    "listening without a session for {secs} s — press the scanner's button now"
+                );
+                let start = std::time::Instant::now();
+                while start.elapsed() < Duration::from_secs(*secs) {
+                    if let Some(ev) = t.poll_event(Duration::from_millis(300))? {
+                        println!(
+                            "{:6.1}s EVENT {}",
+                            start.elapsed().as_secs_f32(),
+                            transport::hex_preview(&ev)
+                        );
+                    }
+                }
+                return Ok(());
+            }
+            let mut s = open(&cli)?;
+            let srd = s.info.has("#SRD");
+            println!("INFO lists #SRD: {srd}");
+            if srd {
+                match s.cmd.panel_ready(true) {
+                    Ok(()) => println!("SRDY #ON accepted"),
+                    Err(e) => println!("SRDY #ON failed: {e:#}"),
+                }
+            }
+            if *idle {
+                s.cmd.finish()?;
+                println!("left control mode (FIN); not polling STAT");
+            }
+            println!("watching for {secs} s — press the scanner's button now");
+            let start = std::time::Instant::now();
+            let mut last_stat = String::new();
+            let mut last_poll = start;
+            while start.elapsed() < Duration::from_secs(*secs) {
+                if let Some(ev) = s.cmd.t.poll_event(Duration::from_millis(300))? {
+                    println!(
+                        "{:6.1}s EVENT {}",
+                        start.elapsed().as_secs_f32(),
+                        transport::hex_preview(&ev)
+                    );
+                }
+                if !*idle && last_poll.elapsed() > Duration::from_secs(2) {
+                    last_poll = std::time::Instant::now();
+                    let st = s.status()?.to_string();
+                    if st != last_stat {
+                        println!("{:6.1}s STAT {}", start.elapsed().as_secs_f32(), st.trim());
+                        last_stat = st;
+                    }
+                }
+            }
+            if srd && !*idle {
+                let _ = s.cmd.panel_ready(false);
+            }
+        }
         Cmd::Clean { wait, force } => {
             let mut s = open(&cli)?;
             if !s.supports_cleaning() {
@@ -189,6 +261,7 @@ fn main() -> Result<()> {
                     eprintln!("Insert the cleaning sheet into the scanner...")
                 }
                 Event::Cleaning => eprintln!("Cleaning (about 30 seconds)..."),
+                Event::WaitingForButton => {}
                 _ => {}
             }));
             s.clean(Duration::from_secs(*wait), *force)?;
@@ -237,6 +310,7 @@ fn scan(cli: &Cli, a: &ScanArgs) -> Result<()> {
         }
         Event::DoubleFeed => eprintln!("\nwarning: double feed detected"),
         Event::Cleaning => {}
+        Event::WaitingForButton => eprintln!("Press the scanner's button to scan..."),
         Event::PageDone(w, h, dpi) => eprintln!(
             "\r  page: {w}x{h} px = {:.0}x{:.0} mm          ",
             w as f64 / dpi as f64 * 25.4,
@@ -246,7 +320,18 @@ fn scan(cli: &Cli, a: &ScanArgs) -> Result<()> {
 
     let mut pages: Vec<output::Page> = Vec::new();
     let max_sheets = if a.batch { u32::MAX } else { a.pages.max(1) };
+    if a.button && !session.supports_button() {
+        bail!("this scanner's button cannot start scans from a computer");
+    }
     for sheet in 0..max_sheets {
+        if a.button {
+            // The first sheet waits as long as it takes; later ones end the batch on timeout.
+            let timeout = (sheet > 0).then(|| Duration::from_secs(a.wait));
+            if !session.wait_for_button(timeout)? {
+                eprintln!("button not pressed within {}s; finishing.", a.wait);
+                break;
+            }
+        }
         if let Err(e) = session.wait_for_paper(Duration::from_secs(a.wait)) {
             if sheet > 0 {
                 eprintln!("{e}; finishing.");
@@ -261,7 +346,7 @@ fn scan(cli: &Cli, a: &ScanArgs) -> Result<()> {
                 dpi: p.dpi,
             });
         }
-        if sheet + 1 < max_sheets {
+        if sheet + 1 < max_sheets && !a.button {
             eprintln!("insert the next sheet (or wait {}s to finish)", a.wait);
         }
     }

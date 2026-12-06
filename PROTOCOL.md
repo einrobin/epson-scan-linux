@@ -239,6 +239,34 @@ FIN                        → 06
 Calibration (`#ADF CALB` in CAPA) uses the same exchange with the payload `#ADFCALB`.
 The scanner refuses to start either function when its battery is low.
 
+### 5.2 Scanner button (push scan)
+
+The panel is armed with `SRDY` in control mode. `INFO` lists `#SRD` when this is supported.
+
+```
+FS X                       → 06
+SRDY x0000004 "#ON "       → SRDY reply            (disarm with "#OFF")
+… idle; keep-alive (IS 0x1000) every few minutes …
+◀── IS 0x9000 [01]         button pressed: start scan
+STAT, PARA, TRDT, IMG …    scan as usual; re-arm with SRDY afterwards
+```
+
+Asynchronous IS event codes (payload byte 0 of a type `0x90` packet): `01` start scan
+(button), `02` disconnect, `03` cancel, `04` stop, `80` timeout, `A0` server error.
+
+**Over USB** the ES-60W did not report its button in any configuration tried, with Wi-Fi on or off:
+
+* Interrupt endpoint `0x83`: 8-byte event packets are defined (byte 0: `01` pull-scan request,
+  `02` stop, `03` disconnect, `04` push-scan request; byte 1: event ID), but none arrived,
+  armed or not, with a transfer kept permanently outstanding.
+* Vendor control requests `0x05` (set event reporting, wValue 1/0) and `0x06` (read it):
+  the ES-60W stalls both.
+* Interface 1 (vendor class, subclass `0xAA`) is an IEEE 1284.4 ("D4") packet channel. The
+  handshake works: the mode switch `00 00 00 1B 01 "@EJL 1284.4\n@EJL\n@EJL\n"` gets reply `C5 00`,
+  Init `00 10` gets `80 00 10`, OpenChannel (17-byte form) for socket `0x21` gets `81 00`, and Credit
+  gets `83 00`. Socket `0x21` carries push-scan SOAP messages (`PushScan`, `JobList`, `ScanEnd`).
+  It stayed silent on button presses.
+
 ## 6. Cropping
 
 The backing plate is dark (luma ≈ 30–40) and documents are aligned to the left edge.

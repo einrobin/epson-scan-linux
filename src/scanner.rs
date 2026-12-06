@@ -22,6 +22,8 @@ pub enum Event {
     PageDone(u32, u32, u32),
     /// The cleaning cycle is running (the cleaning sheet is being fed through).
     Cleaning,
+    /// Waiting for the scanner's button to be pressed.
+    WaitingForButton,
 }
 
 pub type EventSink = Box<dyn FnMut(Event) + Send>;
@@ -222,6 +224,46 @@ impl Session {
         self.cmd.enter_control()?;
         let st = self.cmd.status()?;
         Ok(st.get("#ERR").map(|e| describe_error(&e)))
+    }
+
+    /// Whether the scanner's button can trigger scans (`#SRD` in INFO).
+    pub fn supports_button(&self) -> bool {
+        self.info.has("#SRD")
+    }
+
+    /// Arm the scanner's button and wait until it is pressed.
+    ///
+    /// Returns `Ok(true)` on a press, `Ok(false)` on timeout or when the cancel flag is set.
+    /// The press arrives as an IS event packet (code 1 = start scan), so this needs a
+    /// network connection: the ES-60W does not report its button over USB.
+    pub fn wait_for_button(&mut self, timeout: Option<Duration>) -> Result<bool> {
+        if !self.supports_button() {
+            bail!("this scanner's button cannot start scans from a computer");
+        }
+        if !self.cmd.t.is_network() {
+            bail!(
+                "the ES-60W reports its button only over Wi-Fi: connect over the network \
+                 (USB can stay plugged in for charging)"
+            );
+        }
+        self.cmd.panel_ready(true)?;
+        self.emit(Event::WaitingForButton);
+        let start = Instant::now();
+        loop {
+            if self.cancel.load(Ordering::Relaxed) || timeout.is_some_and(|t| start.elapsed() > t) {
+                let _ = self.cmd.panel_ready(false);
+                return Ok(false);
+            }
+            let Some(ev) = self.cmd.t.poll_event(Duration::from_millis(300))? else {
+                continue;
+            };
+            log::info!("scanner event {ev:02x?}");
+            match ev.first().copied() {
+                Some(1) => return Ok(true),
+                Some(2) => bail!("the scanner closed the connection"),
+                _ => {}
+            }
+        }
     }
 
     /// Whether the scanner offers a cleaning cycle (`#ADF CLEN` in CAPA).

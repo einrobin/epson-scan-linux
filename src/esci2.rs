@@ -402,6 +402,13 @@ impl Esci2 {
         self.request(b"CAN ", None).map(|_| ())
     }
 
+    /// Arm (or disarm) the scanner's button for push-scan while the host is waiting.
+    pub fn panel_ready(&mut self, on: bool) -> Result<()> {
+        self.enter_control()?;
+        self.request(b"SRDY", Some(if on { b"#ON " } else { b"#OFF" }))
+            .map(|_| ())
+    }
+
     /// Mechanical control, e.g. `#ADFCLEN` (cleaning cycle) or `#ADFCALB` (calibration).
     pub fn mechanical(&mut self, payload: &[u8]) -> Result<Reply> {
         self.enter_control()?;

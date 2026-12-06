@@ -24,6 +24,12 @@ pub trait Transport {
     fn close(&mut self) {}
     /// Throw away buffered/stale input after a protocol hiccup.
     fn resync(&mut self) {}
+    /// Wait up to `timeout` for an unsolicited event from the scanner (button press,
+    /// disconnect, ...). Returns its raw bytes. Only call while no command is in progress.
+    fn poll_event(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>> {
+        std::thread::sleep(timeout);
+        Ok(None)
+    }
 }
 
 // ---------------------------------------------------------------- USB ----
@@ -32,6 +38,8 @@ pub struct UsbTransport {
     _iface: nusb::Interface,
     ep_out: nusb::Endpoint<nusb::transfer::Bulk, nusb::transfer::Out>,
     ep_in: nusb::Endpoint<nusb::transfer::Bulk, nusb::transfer::In>,
+    /// Interrupt IN endpoint: the scanner reports button presses and other events here.
+    ep_int: Option<nusb::Endpoint<nusb::transfer::Interrupt, nusb::transfer::In>>,
     pending: Vec<u8>,
     timeout: Duration,
 }
@@ -91,16 +99,19 @@ impl UsbTransport {
             for alt in iface.alt_settings() {
                 let mut bin = None;
                 let mut bout = None;
+                let mut int_in = None;
                 for ep in alt.endpoints() {
-                    if ep.transfer_type() == TransferType::Bulk {
-                        match ep.direction() {
-                            Direction::In => bin = bin.or(Some(ep.address())),
-                            Direction::Out => bout = bout.or(Some(ep.address())),
+                    match (ep.transfer_type(), ep.direction()) {
+                        (TransferType::Bulk, Direction::In) => bin = bin.or(Some(ep.address())),
+                        (TransferType::Bulk, Direction::Out) => bout = bout.or(Some(ep.address())),
+                        (TransferType::Interrupt, Direction::In) => {
+                            int_in = int_in.or(Some(ep.address()))
                         }
+                        _ => {}
                     }
                 }
                 if let (Some(i), Some(o)) = (bin, bout) {
-                    found = Some((iface.interface_number(), i, o));
+                    found = Some((iface.interface_number(), i, o, int_in));
                     break;
                 }
             }
@@ -108,18 +119,27 @@ impl UsbTransport {
                 break;
             }
         }
-        let (ifnum, ep_in, ep_out) =
+        let (ifnum, ep_in, ep_out, ep_int) =
             found.ok_or_else(|| anyhow!("no bulk endpoints on scanner"))?;
-        log::debug!("interface {ifnum}, bulk in {ep_in:#04x}, bulk out {ep_out:#04x}");
+        log::debug!(
+            "interface {ifnum}, bulk in {ep_in:#04x}, bulk out {ep_out:#04x}, interrupt in {ep_int:02x?}"
+        );
         let iface = dev.detach_and_claim_interface(ifnum).wait().context(
             "claiming the scanner's USB interface failed (is another program using it?)",
         )?;
         let ep_out = iface.endpoint::<nusb::transfer::Bulk, nusb::transfer::Out>(ep_out)?;
         let ep_in = iface.endpoint::<nusb::transfer::Bulk, nusb::transfer::In>(ep_in)?;
+        let ep_int = match ep_int {
+            Some(a) => iface
+                .endpoint::<nusb::transfer::Interrupt, nusb::transfer::In>(a)
+                .ok(),
+            None => None,
+        };
         let mut t = UsbTransport {
             _iface: iface,
             ep_out,
             ep_in,
+            ep_int,
             pending: Vec::new(),
             timeout: Duration::from_secs(30),
         };
@@ -149,6 +169,27 @@ impl UsbTransport {
 impl Transport for UsbTransport {
     fn resync(&mut self) {
         self.drain();
+    }
+
+    fn poll_event(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>> {
+        let Some(ep) = self.ep_int.as_mut() else {
+            std::thread::sleep(timeout);
+            return Ok(None);
+        };
+        // Keep one interrupt transfer outstanding at all times and never cancel it on a
+        // timeout: cancelling and resubmitting can lose the scanner's event packet.
+        if ep.pending() == 0 {
+            let len = ep.max_packet_size().max(1);
+            ep.submit(nusb::transfer::Buffer::new(len));
+        }
+        let Some(c) = ep.wait_next_complete(timeout) else {
+            return Ok(None);
+        };
+        match c.status {
+            Ok(()) if c.actual_len > 0 => Ok(Some(c.buffer[..c.actual_len].to_vec())),
+            Ok(()) | Err(nusb::transfer::TransferError::Cancelled) => Ok(None),
+            Err(e) => bail!("USB event read failed: {e}"),
+        }
     }
 
     fn write(&mut self, data: &[u8], _reply_len: usize) -> Result<()> {
@@ -207,7 +248,13 @@ pub struct NetTransport {
     announced: usize,
     pending: Vec<u8>,
     open: bool,
+    /// Event packets (type 0x90) that arrived while reading a reply.
+    events: std::collections::VecDeque<Vec<u8>>,
+    last_sent: std::time::Instant,
 }
+
+/// Idle sessions are kept alive with an empty 0x1000 packet.
+const KEEPALIVE: Duration = Duration::from_secs(240);
 
 struct IsPacket {
     kind: u8,
@@ -237,6 +284,8 @@ impl NetTransport {
             announced: 0,
             pending: Vec::new(),
             open: false,
+            events: Default::default(),
+            last_sent: std::time::Instant::now(),
         };
 
         // 1. Greeting from the scanner.
@@ -288,6 +337,7 @@ impl NetTransport {
         p.extend_from_slice(payload);
         log::trace!("NET >> {}", hex_preview(&p));
         self.sock.write_all(&p)?;
+        self.last_sent = std::time::Instant::now();
         Ok(())
     }
 
@@ -341,7 +391,7 @@ impl Transport for NetTransport {
             let p = self.recv_packet()?;
             match p.kind {
                 0xA0 => self.pending.extend_from_slice(&p.payload),
-                0x90 | 0x91 => log::debug!("async event packet {:02x?}", p.payload),
+                0x90 => self.events.push_back(p.payload),
                 k => log::debug!("ignoring IS packet type {k:#04x}"),
             }
         }
@@ -351,6 +401,41 @@ impl Transport for NetTransport {
 
     fn is_network(&self) -> bool {
         true
+    }
+
+    fn poll_event(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>> {
+        if let Some(e) = self.events.pop_front() {
+            return Ok(Some(e));
+        }
+        if self.last_sent.elapsed() > KEEPALIVE {
+            self.send_packet(0x10, 0x00, &[])?;
+        }
+        // Wait for the start of a packet without consuming it, then read it whole.
+        self.sock
+            .set_read_timeout(Some(timeout.max(Duration::from_millis(1))))?;
+        let mut b = [0u8; 1];
+        let peeked = self.sock.peek(&mut b);
+        self.sock.set_read_timeout(Some(Duration::from_secs(60)))?;
+        match peeked {
+            Ok(0) => bail!("the scanner closed the network connection"),
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        }
+        let p = self.recv_packet()?;
+        if p.kind == 0x90 {
+            Ok(Some(p.payload))
+        } else {
+            log::debug!("unexpected IS packet type {:#04x} while idle", p.kind);
+            Ok(None)
+        }
     }
 
     fn close(&mut self) {

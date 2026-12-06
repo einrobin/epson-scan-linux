@@ -48,6 +48,7 @@ struct Settings {
     paper: String,
     auto_crop: bool,
     continuous: bool,
+    use_button: bool,
     wait_secs: u64,
     last_dir: Option<PathBuf>,
 }
@@ -62,6 +63,7 @@ impl Default for Settings {
             paper: "auto".into(),
             auto_crop: true,
             continuous: false,
+            use_button: false,
             wait_secs: 30,
             last_dir: None,
         }
@@ -170,12 +172,17 @@ impl App {
             self.tx.clone(),
             ctx.clone(),
         );
-        let (continuous, wait) = (
+        let (continuous, button, wait) = (
             self.s.continuous,
+            self.s.use_button,
             Duration::from_secs(self.s.wait_secs.max(5)),
         );
         std::thread::spawn(move || {
-            let result = scan_worker(&conn, &settings, continuous, wait, &cancel, &tx, &ctx);
+            let result = if button {
+                button_worker(&conn, &settings, &cancel, &tx, &ctx)
+            } else {
+                scan_worker(&conn, &settings, continuous, wait, &cancel, &tx, &ctx)
+            };
             let _ = tx.send(Msg::Done(result.map_err(|e| format!("{e:#}"))));
             ctx.request_repaint();
         });
@@ -209,6 +216,7 @@ impl App {
                     let text = match e {
                         Event::WaitingForPaper => "Insert the cleaning sheet into the scanner…",
                         Event::Cleaning => "Cleaning… (about 30 seconds)",
+                        Event::WaitingForButton => return,
                         _ => return,
                     };
                     let _ = tx2.send(Msg::Status(text.into()));
@@ -340,6 +348,74 @@ impl App {
     }
 }
 
+/// Progress events from the scanner session, turned into status messages for the UI.
+fn event_sink(tx: &Sender<Msg>, ctx: &egui::Context) -> es60w::scanner::EventSink {
+    let (tx, ctx) = (tx.clone(), ctx.clone());
+    Box::new(move |e| {
+        let m = match e {
+            Event::WaitingForPaper => Msg::Status("Insert a document into the scanner…".into()),
+            Event::Scanning => Msg::Status("Scanning…".into()),
+            Event::Receiving(n) => Msg::Progress(n),
+            Event::DoubleFeed => Msg::Status("Warning: double feed detected.".into()),
+            Event::Cleaning => return,
+            Event::WaitingForButton => {
+                Msg::Status("Ready: insert a document and press the scanner's button.".into())
+            }
+            Event::PageDone(w, h, dpi) => Msg::Status(format!(
+                "Page scanned: {:.0} × {:.0} mm",
+                w as f64 / dpi as f64 * 25.4,
+                h as f64 / dpi as f64 * 25.4
+            )),
+        };
+        let _ = tx.send(m);
+        ctx.request_repaint();
+    })
+}
+
+/// Stay connected and scan a sheet each time the scanner's button is pressed, until stopped.
+fn button_worker(
+    conn: &Connection,
+    settings: &ScanSettings,
+    cancel: &Arc<AtomicBool>,
+    tx: &Sender<Msg>,
+    ctx: &egui::Context,
+) -> anyhow::Result<usize> {
+    let send = |m: Msg| {
+        let _ = tx.send(m);
+        ctx.request_repaint();
+    };
+    send(Msg::Status("Connecting to the scanner…".into()));
+    let mut session = es60w::open_session(conn)?;
+    if !session.supports_button() {
+        anyhow::bail!("this scanner's button cannot start scans from a computer");
+    }
+    session.set_cancel_flag(cancel.clone());
+    session.set_events(event_sink(tx, ctx));
+    let mut count = 0;
+    while session.wait_for_button(None)? {
+        match session
+            .wait_for_paper(Duration::from_secs(15))
+            .and_then(|()| session.scan_sheet(settings))
+        {
+            Ok(pages) => {
+                for p in pages {
+                    send(Msg::Page(p.image, p.dpi));
+                    count += 1;
+                }
+            }
+            // A press without a document is not fatal: keep listening.
+            Err(e) if e.to_string().contains("no document") => {
+                send(Msg::Status(
+                    "No document inserted. Insert one and press the button again.".into(),
+                ));
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(count)
+}
+
 fn scan_worker(
     conn: &Connection,
     settings: &ScanSettings,
@@ -356,25 +432,7 @@ fn scan_worker(
     send(Msg::Status("Connecting to the scanner…".into()));
     let mut session = es60w::open_session(conn)?;
     session.set_cancel_flag(cancel.clone());
-    {
-        let (tx, ctx) = (tx.clone(), ctx.clone());
-        session.set_events(Box::new(move |e| {
-            let m = match e {
-                Event::WaitingForPaper => Msg::Status("Insert a document into the scanner…".into()),
-                Event::Scanning => Msg::Status("Scanning…".into()),
-                Event::Receiving(n) => Msg::Progress(n),
-                Event::DoubleFeed => Msg::Status("Warning: double feed detected.".into()),
-                Event::Cleaning => return,
-                Event::PageDone(w, h, dpi) => Msg::Status(format!(
-                    "Page scanned: {:.0} × {:.0} mm",
-                    w as f64 / dpi as f64 * 25.4,
-                    h as f64 / dpi as f64 * 25.4
-                )),
-            };
-            let _ = tx.send(m);
-            ctx.request_repaint();
-        }));
-    }
+    session.set_events(event_sink(tx, ctx));
     let mut count = 0;
     loop {
         // First sheet: wait up to two minutes; later sheets: the configured pause.
@@ -519,14 +577,29 @@ impl eframe::App for App {
                         );
                     }
                 }
-                ui.checkbox(&mut self.s.continuous, "Keep scanning sheets")
-                    .on_hover_text("After each sheet, wait for the next one until no paper is inserted for a while.");
-                if self.s.continuous {
-                    ui.horizontal(|ui| {
-                        ui.label("Stop after");
-                        ui.add(egui::DragValue::new(&mut self.s.wait_secs).range(5..=600).suffix(" s"));
-                    });
+                ui.checkbox(&mut self.s.use_button, "Start with the scanner's button").on_hover_text(
+                    "Stay connected and scan each time the button on the scanner is pressed.",
+                );
+                if self.s.use_button && !self.s.use_wifi {
+                    ui.label(
+                        egui::RichText::new(
+                            "The scanner reports its button only over Wi-Fi. Choose Wi-Fi above \
+                             (the USB cable can stay plugged in for charging).",
+                        )
+                        .small()
+                        .color(ui.visuals().warn_fg_color),
+                    );
                 }
+                ui.add_enabled_ui(!self.s.use_button, |ui| {
+                    ui.checkbox(&mut self.s.continuous, "Keep scanning sheets")
+                    .on_hover_text("After each sheet, wait for the next one until no paper is inserted for a while.");
+                    if self.s.continuous {
+                        ui.horizontal(|ui| {
+                            ui.label("Stop after");
+                            ui.add(egui::DragValue::new(&mut self.s.wait_secs).range(5..=600).suffix(" s"));
+                        });
+                    }
+                });
             });
 
             ui.add_space(10.0);
@@ -536,7 +609,15 @@ impl eframe::App for App {
                     self.cancel.store(true, Ordering::Relaxed);
                     self.status = "Stopping after the current sheet…".into();
                 }
-            } else if ui.add_sized(big, egui::Button::new(egui::RichText::new("Scan").heading())).clicked() {
+            } else if ui
+                .add_sized(
+                    big,
+                    egui::Button::new(
+                        egui::RichText::new(if self.s.use_button { "Listen for button" } else { "Scan" }).heading(),
+                    ),
+                )
+                .clicked()
+            {
                 self.start_scan(&ctx);
             }
             ui.add_space(4.0);

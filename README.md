@@ -35,6 +35,8 @@ Start **ES-60W Scanner** from the application menu, or run `es60w-gui`.
 1. Choose **USB** or **Wi-Fi**. For Wi-Fi, **Find** searches your network for the scanner.
 2. Pick resolution, colour and paper size. **Auto** handles any size and crops to the document.
 3. Press **Scan** and insert a document. With **Keep scanning sheets**, insert one sheet after another.
+   With **Start with the scanner's button** (Wi-Fi), press **Listen for button**. Each press of the
+   scanner's button scans the inserted document, until you press **Stop**.
 4. Rotate or remove pages if needed, then **Save…** as one PDF, or as PNG/JPEG/TIFF.
 
 Settings are remembered between runs.
@@ -52,6 +54,8 @@ es60w --net 192.168.1.69 scan -o receipt.png
 es60w scan -o letter.pdf -p a4 -m gray
 es60w scan -o bills.pdf --batch     # keep feeding sheets; stops 60 s after the last one
 es60w scan -o card.jpg -p card -r 600
+es60w --net 192.168.1.69 scan -b   # wait for the scanner's button, then scan
+es60w --net 192.168.1.69 scan -b --batch -o day.pdf   # one sheet per button press
 es60w clean                         # cleaning cycle: insert the cleaning sheet when asked
 ```
 
@@ -66,6 +70,7 @@ The scan waits (up to `--wait` seconds, default 60) for a document to be inserte
 | `--no-crop` | | keep the full 8.5"-wide image in auto mode |
 | `--crop-threshold` | 40 | raise it if dark backing streaks are kept, lower it for grey or dark paper |
 | `-n, --pages` / `--batch` | 1 | several sheets into one PDF |
+| `-b, --button` | | start each sheet with the scanner's button (Wi-Fi only, see below) |
 | `-v` / `-vv` / `-vvv` | | info / debug / full protocol trace |
 
 ## Notes
@@ -74,6 +79,9 @@ The scan waits (up to `--wait` seconds, default 60) for a document to be inserte
   but scanning fails with "permission denied", copy `packaging/60-es60w.rules` to
   `/etc/udev/rules.d/` and replug the scanner.
 * **Wi-Fi:** the scanner must be on the same network. Only one computer can use it at a time.
+* **Scanner button:** the ES-60W reports its button to a computer only over Wi-Fi. Over USB it sends
+  nothing, even with Epson's push-scan channel open (see PROTOCOL.md). The USB cable can stay
+  plugged in for charging while you use the button over Wi-Fi.
 * **Vertical lines in scans** come from dust on the scanner glass. Run the cleaning cycle
   (`es60w clean`, or **Maintenance → Clean scanner** in the app) with the dry cleaning sheet
   that came with the scanner, or one from Epson's maintenance sheet kit (B12B819481). Repeat
