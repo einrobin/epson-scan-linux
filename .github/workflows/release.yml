@@ -46,7 +46,7 @@ jobs:
         run: cargo deb --no-build --no-strip --output target/debian/
 
       - name: AppImage
-        run: packaging/build-appimage.sh
+        run: bash packaging/build-appimage.sh
 
       - name: Tarball
         run: |
