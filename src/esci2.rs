@@ -401,6 +401,12 @@ impl Esci2 {
     pub fn cancel(&mut self) -> Result<()> {
         self.request(b"CAN ", None).map(|_| ())
     }
+
+    /// Mechanical control, e.g. `#ADFCLEN` (cleaning cycle) or `#ADFCALB` (calibration).
+    pub fn mechanical(&mut self, payload: &[u8]) -> Result<Reply> {
+        self.enter_control()?;
+        self.request(b"MECH", Some(payload))
+    }
 }
 
 impl Drop for Esci2 {

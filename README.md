@@ -52,6 +52,7 @@ es60w --net 192.168.1.69 scan -o receipt.png
 es60w scan -o letter.pdf -p a4 -m gray
 es60w scan -o bills.pdf --batch     # keep feeding sheets; stops 60 s after the last one
 es60w scan -o card.jpg -p card -r 600
+es60w clean                         # cleaning cycle: insert the cleaning sheet when asked
 ```
 
 The scan waits (up to `--wait` seconds, default 60) for a document to be inserted.
@@ -73,7 +74,10 @@ The scan waits (up to `--wait` seconds, default 60) for a document to be inserte
   but scanning fails with "permission denied", copy `packaging/60-es60w.rules` to
   `/etc/udev/rules.d/` and replug the scanner.
 * **Wi-Fi:** the scanner must be on the same network. Only one computer can use it at a time.
-* **Vertical lines in scans** come from dust on the scanner glass. Clean the glass.
+* **Vertical lines in scans** come from dust on the scanner glass. Run the cleaning cycle
+  (`es60w clean`, or **Maintenance → Clean scanner** in the app) with the dry cleaning sheet
+  that came with the scanner, or one from Epson's maintenance sheet kit (B12B819481). Repeat
+  if lines remain. Epson advises against opening the case and against alcohol or solvents.
 * If a scan is interrupted, the next run resets the scanner session automatically.
 * Scanner user authentication is not supported.
 

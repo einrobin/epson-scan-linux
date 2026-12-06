@@ -81,6 +81,7 @@ enum Msg {
     Done(Result<usize, String>),
     Found(Vec<String>),
     Saved(Result<Vec<PathBuf>, String>),
+    CleanDone(Result<(), String>),
 }
 
 struct App {
@@ -180,6 +181,46 @@ impl App {
         });
     }
 
+    fn start_clean(&mut self, ctx: &egui::Context) {
+        if self.s.use_wifi && self.s.host.trim().is_empty() {
+            self.error = Some("Enter the scanner's IP address or press Find.".into());
+            return;
+        }
+        self.error = None;
+        self.busy = true;
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let (conn, cancel, tx, ctx) = (
+            self.connection(),
+            self.cancel.clone(),
+            self.tx.clone(),
+            ctx.clone(),
+        );
+        std::thread::spawn(move || {
+            let result = (|| -> anyhow::Result<()> {
+                let send = |m: Msg| {
+                    let _ = tx.send(m);
+                    ctx.request_repaint();
+                };
+                send(Msg::Status("Connecting to the scanner…".into()));
+                let mut session = es60w::open_session(&conn)?;
+                session.set_cancel_flag(cancel.clone());
+                let (tx2, ctx2) = (tx.clone(), ctx.clone());
+                session.set_events(Box::new(move |e| {
+                    let text = match e {
+                        Event::WaitingForPaper => "Insert the cleaning sheet into the scanner…",
+                        Event::Cleaning => "Cleaning… (about 30 seconds)",
+                        _ => return,
+                    };
+                    let _ = tx2.send(Msg::Status(text.into()));
+                    ctx2.request_repaint();
+                }));
+                session.clean(Duration::from_secs(120), false)
+            })();
+            let _ = tx.send(Msg::CleanDone(result.map_err(|e| format!("{e:#}"))));
+            ctx.request_repaint();
+        });
+    }
+
     fn start_discover(&mut self, ctx: &egui::Context) {
         self.discovering = true;
         self.status = "Searching the network for scanners…".into();
@@ -264,6 +305,20 @@ impl App {
                     }
                     self.found = list;
                 }
+                Msg::CleanDone(r) => {
+                    self.busy = false;
+                    match r {
+                        Ok(()) => {
+                            self.status =
+                                "Cleaning finished. Scan a blank sheet to check for lines.".into()
+                        }
+                        Err(e) if e.contains("cancelled") => self.status = "Stopped.".into(),
+                        Err(e) => {
+                            self.status = "Cleaning failed.".into();
+                            self.error = Some(e);
+                        }
+                    }
+                }
                 Msg::Saved(r) => match r {
                     Ok(files) => {
                         if let Some(dir) = files.first().and_then(|f| f.parent()) {
@@ -309,6 +364,7 @@ fn scan_worker(
                 Event::Scanning => Msg::Status("Scanning…".into()),
                 Event::Receiving(n) => Msg::Progress(n),
                 Event::DoubleFeed => Msg::Status("Warning: double feed detected.".into()),
+                Event::Cleaning => return,
                 Event::PageDone(w, h, dpi) => Msg::Status(format!(
                     "Page scanned: {:.0} × {:.0} mm",
                     w as f64 / dpi as f64 * 25.4,
@@ -487,6 +543,24 @@ impl eframe::App for App {
             ui.add_enabled_ui(!self.pages.is_empty() && !self.busy, |ui| {
                 if ui.add_sized(egui::vec2(ui.available_width(), 28.0), egui::Button::new("Save…")).clicked() {
                     self.save(&ctx);
+                }
+            });
+
+            ui.add_space(6.0);
+            egui::CollapsingHeader::new("Maintenance").show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "Lines in scans usually mean dust on the glass. Insert the dry cleaning sheet \
+                         that came with the scanner (or one from Epson's maintenance kit B12B819481), \
+                         then press Clean.",
+                    )
+                    .small(),
+                );
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Clean scanner"))
+                    .clicked()
+                {
+                    self.start_clean(&ctx);
                 }
             });
 

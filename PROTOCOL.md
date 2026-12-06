@@ -149,7 +149,8 @@ one `#ADF` per item, so repeated keys should be merged.
 | `IMG ` | — | next chunk of image data + page tokens |
 | `CAN ` | — | cancels the job |
 | `FIN ` | — | ends the job and leaves control mode |
-| `EXI `, `JOB `, `AFM `, `MECH`, `RESA` | | extended info, job modes, auto-feed mode, mechanics, maintenance (not needed for scanning) |
+| `MECH` | `#ADFCLEN` / `#ADFCALB` | mechanical functions: cleaning cycle / calibration (§5.1) |
+| `EXI `, `JOB `, `AFM `, `RESA` | | extended info, job modes, auto-feed mode, maintenance results (not needed for scanning) |
 
 ### 4.6 INFO and CAPA on the ES-60W
 
@@ -221,6 +222,22 @@ Notes:
   previous session is still active. Drain the input, send `CAN ` and `FIN `, then `FS X` again.
 * **Authentication.** If user authentication is enabled on the scanner, `#nrd AFEN` is
   reported and `TRDT` must carry credentials. This is not covered here.
+
+### 5.1 Cleaning cycle
+
+Offered when `CAPA` lists `#ADF CLEN` (the ES-60W does). The user inserts a cleaning sheet,
+and the scanner feeds it through the paper path, which takes about 30 seconds.
+
+```
+FS X                       → 06
+STAT                       → wait until "#ERR ADF PE" is gone (sheet inserted)
+MECH x0000008 "#ADFCLEN"   → MECH reply; "#err ADF PE" if no sheet is loaded
+STAT                       → may report busy while the sheet runs; afterwards "ADF PE" (sheet ejected)
+FIN                        → 06
+```
+
+Calibration (`#ADF CALB` in CAPA) uses the same exchange with the payload `#ADFCALB`.
+The scanner refuses to start either function when its battery is low.
 
 ## 6. Cropping
 

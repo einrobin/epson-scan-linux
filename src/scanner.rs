@@ -20,6 +20,8 @@ pub enum Event {
     DoubleFeed,
     /// A page was completed (width, height in pixels, dpi).
     PageDone(u32, u32, u32),
+    /// The cleaning cycle is running (the cleaning sheet is being fed through).
+    Cleaning,
 }
 
 pub type EventSink = Box<dyn FnMut(Event) + Send>;
@@ -220,6 +222,41 @@ impl Session {
         self.cmd.enter_control()?;
         let st = self.cmd.status()?;
         Ok(st.get("#ERR").map(|e| describe_error(&e)))
+    }
+
+    /// Whether the scanner offers a cleaning cycle (`#ADF CLEN` in CAPA).
+    pub fn supports_cleaning(&self) -> bool {
+        self.cap_has("#ADF", "CLEN")
+    }
+
+    /// Run the scanner's cleaning cycle: it feeds the inserted cleaning sheet through the
+    /// paper path (about 30 seconds). Waits for the sheet unless `force` is set.
+    pub fn clean(&mut self, wait: Duration, force: bool) -> Result<()> {
+        if !self.supports_cleaning() {
+            bail!("this scanner does not offer a cleaning cycle");
+        }
+        if !force {
+            self.wait_for_paper(wait)?;
+        }
+        self.emit(Event::Cleaning);
+        self.cmd.mechanical(b"#ADFCLEN")?;
+        // The scanner is busy while the sheet runs through; wait until it answers STAT again.
+        let start = Instant::now();
+        let st = loop {
+            match self.cmd.status() {
+                Ok(st) => break st,
+                Err(e) if start.elapsed() < Duration::from_secs(120) && is_busy(&e) => {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        self.cmd.finish()?;
+        // The ejected sheet leaves the feeder empty ("PE"); anything else is a real problem.
+        match st.get("#ERR").map(|e| describe_error(&e)) {
+            Some(e) if !e.contains("PE") => bail!("scanner reports after cleaning: {e}"),
+            _ => Ok(()),
+        }
     }
 
     /// Wait until a document is inserted (no "#ERR ... PE" in STAT).
@@ -511,4 +548,9 @@ pub fn patch_jpeg_height(data: &mut [u8], height: u16) {
         }
         i += 2 + len;
     }
+}
+
+fn is_busy(e: &anyhow::Error) -> bool {
+    let m = e.to_string();
+    m.contains("current state") || m.contains("busy")
 }

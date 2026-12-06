@@ -41,6 +41,15 @@ enum Cmd {
     Info,
     /// Scan document(s).
     Scan(ScanArgs),
+    /// Clean the paper path: insert the cleaning sheet, the scanner feeds it through (~30 s).
+    Clean {
+        /// Seconds to wait for the cleaning sheet to be inserted.
+        #[arg(long, default_value_t = 60)]
+        wait: u64,
+        /// Start the cleaning cycle even if no sheet is detected.
+        #[arg(long, hide = true)]
+        force: bool,
+    },
 }
 
 #[derive(clap::Args)]
@@ -170,6 +179,21 @@ fn main() -> Result<()> {
             println!("Derived geometry: {:?}", s.geometry);
         }
         Cmd::Scan(a) => scan(&cli, a)?,
+        Cmd::Clean { wait, force } => {
+            let mut s = open(&cli)?;
+            if !s.supports_cleaning() {
+                bail!("this scanner does not offer a cleaning cycle");
+            }
+            s.set_events(Box::new(|e| match e {
+                Event::WaitingForPaper => {
+                    eprintln!("Insert the cleaning sheet into the scanner...")
+                }
+                Event::Cleaning => eprintln!("Cleaning (about 30 seconds)..."),
+                _ => {}
+            }));
+            s.clean(Duration::from_secs(*wait), *force)?;
+            println!("Cleaning finished. Scan a blank sheet to check for remaining lines.");
+        }
     }
     Ok(())
 }
@@ -212,6 +236,7 @@ fn scan(cli: &Cli, a: &ScanArgs) -> Result<()> {
             let _ = std::io::stderr().flush();
         }
         Event::DoubleFeed => eprintln!("\nwarning: double feed detected"),
+        Event::Cleaning => {}
         Event::PageDone(w, h, dpi) => eprintln!(
             "\r  page: {w}x{h} px = {:.0}x{:.0} mm          ",
             w as f64 / dpi as f64 * 25.4,
