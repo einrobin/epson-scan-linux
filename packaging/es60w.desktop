@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ES-60W Scanner
+GenericName=Document Scanner
+Comment=Scan receipts, cards and documents from an Epson ES-60W over USB or Wi-Fi
+Exec=es60w-gui
+Icon=es60w
+Terminal=false
+Categories=Graphics;Scanning;
+Keywords=scan;scanner;receipt;epson;es-60w;document;
+StartupWMClass=es60w

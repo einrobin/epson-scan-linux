@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3b4252"/>
+      <stop offset="1" stop-color="#232833"/>
+    </linearGradient>
+    <linearGradient id="paper" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e6e9ef"/>
+    </linearGradient>
+  </defs>
+  <!-- receipt coming out of the scanner -->
+  <path d="M84 144 V24 l11 -8 l11 8 l11 -8 l11 8 l11 -8 l11 8 l11 -8 l11 8 V144 Z" fill="url(#paper)" stroke="#c7ccd6" stroke-width="2" stroke-linejoin="round"/>
+  <g stroke="#8a93a6" stroke-width="5" stroke-linecap="round">
+    <line x1="100" y1="46" x2="156" y2="46"/>
+    <line x1="100" y1="64" x2="140" y2="64"/>
+    <line x1="100" y1="82" x2="156" y2="82"/>
+    <line x1="100" y1="100" x2="132" y2="100"/>
+    <line x1="100" y1="118" x2="156" y2="118"/>
+  </g>
+  <!-- scanner body -->
+  <rect x="24" y="128" width="208" height="84" rx="22" fill="url(#body)"/>
+  <rect x="64" y="138" width="128" height="10" rx="5" fill="#11141a"/>
+  <!-- scan light -->
+  <rect x="40" y="176" width="176" height="8" rx="4" fill="#4fc3f7"/>
+  <circle cx="204" cy="198" r="6" fill="#7bd88f"/>
+</svg>

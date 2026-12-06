@@ -1,0 +1,2 @@
+# Epson ES-60W: give the logged-in user access to the scanner over USB.
+SUBSYSTEM=="usb", ATTR{idVendor}=="04b8", ATTR{idProduct}=="016e", MODE="0660", TAG+="uaccess"

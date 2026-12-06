@@ -1,0 +1,61 @@
+[package]
+name = "es60w"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Epson ES-60W scanning for Linux over USB and Wi-Fi, any paper size"
+readme = "README.md"
+keywords = ["scanner", "epson", "esci", "receipt", "linux"]
+categories = ["command-line-utilities", "hardware-support"]
+default-run = "es60w"
+
+[features]
+default = ["gui"]
+gui = ["dep:eframe", "dep:rfd", "dep:serde"]
+
+[[bin]]
+name = "es60w"
+path = "src/main.rs"
+
+[[bin]]
+name = "es60w-gui"
+path = "src/bin/es60w-gui.rs"
+required-features = ["gui"]
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+env_logger = "0.11.12"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "tiff"] }
+log = "0.4.35"
+nusb = { version = "0.2.9", default-features = false }
+
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "accesskit", "persistence"], optional = true }
+rfd = { version = "0.18.0", optional = true }
+serde = { version = "1.0.229", features = ["derive"], optional = true }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[package.metadata.deb]
+maintainer = "Robin Michalik <robin.michalik@hotmail.com>"
+section = "graphics"
+priority = "optional"
+extended-description = """\
+Scan documents of any size (receipts, cards, letters, long paper) from an \
+Epson ES-60W over USB or Wi-Fi. Includes a desktop application (es60w-gui) \
+and a command-line tool (es60w)."""
+depends = "$auto, libxkbcommon0, libegl1 | libgl1"
+recommends = "xdg-desktop-portal"
+assets = [
+    ["target/release/es60w", "usr/bin/", "755"],
+    ["target/release/es60w-gui", "usr/bin/", "755"],
+    ["packaging/es60w.desktop", "usr/share/applications/", "644"],
+    ["packaging/icons/es60w.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["packaging/icons/es60w-256.png", "usr/share/icons/hicolor/256x256/apps/es60w.png", "644"],
+    ["packaging/60-es60w.rules", "usr/lib/udev/rules.d/", "644"],
+    ["README.md", "usr/share/doc/es60w/", "644"],
+    ["PROTOCOL.md", "usr/share/doc/es60w/", "644"],
+]

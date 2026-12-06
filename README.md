@@ -1,0 +1,97 @@
+# es60w — Epson ES-60W scanning on Linux (USB + Wi-Fi)
+
+A desktop application and command-line tool that talk to the Epson ES-60W directly over
+USB or Wi-Fi, using the scanner's ESC/I-2 protocol (see [PROTOCOL.md](PROTOCOL.md)).
+
+Generic Linux scanning doesn't handle this well: **documents of any size**. Receipts, cards,
+strips and long paper up to 72" are scanned full-width until the paper ends, then
+cropped to the document automatically.
+
+## Install
+
+Download a package from the GitHub releases (built by the release workflow):
+
+| Package | |
+|---|---|
+| `es60w_<version>_amd64.deb` | Debian/Ubuntu: `sudo apt install ./es60w_*.deb` (includes the udev rule and menu entry) |
+| `ES-60W_Scanner-<version>-x86_64.AppImage` | any distribution: `chmod +x` and run; `./ES-60W_Scanner-*.AppImage --cli scan …` runs the CLI |
+| `es60w-<version>-x86_64-linux.tar.gz` | plain binaries plus the `.desktop` file, icons and udev rule |
+
+Or build from source (Rust ≥ 1.95, <https://rustup.rs>):
+
+```sh
+cargo build --release                       # target/release/es60w and target/release/es60w-gui
+cargo install --path .                      # into ~/.cargo/bin
+cargo build --release --no-default-features # command-line tool only, no GUI dependencies
+```
+
+No C libraries are needed at build time. The desktop app uses OpenGL (X11 or Wayland), and
+file dialogs go through the XDG desktop portal.
+
+## Desktop app
+
+Start **ES-60W Scanner** from the application menu, or run `es60w-gui`.
+
+1. Choose **USB** or **Wi-Fi**. For Wi-Fi, **Find** searches your network for the scanner.
+2. Pick resolution, colour and paper size. **Auto** handles any size and crops to the document.
+3. Press **Scan** and insert a document. With **Keep scanning sheets**, insert one sheet after another.
+4. Rotate or remove pages if needed, then **Save…** as one PDF, or as PNG/JPEG/TIFF.
+
+Settings are remembered between runs.
+
+## Command line
+
+```sh
+es60w list                          # Epson scanners on USB
+es60w discover                      # find the scanner on your Wi-Fi network (TCP port 1865)
+es60w info                          # what the scanner reports (USB)
+es60w --net 192.168.1.69 info       # same over Wi-Fi
+
+es60w scan -o receipt.pdf           # USB, 300 dpi colour, auto size + crop -> PDF
+es60w --net 192.168.1.69 scan -o receipt.png
+es60w scan -o letter.pdf -p a4 -m gray
+es60w scan -o bills.pdf --batch     # keep feeding sheets; stops 60 s after the last one
+es60w scan -o card.jpg -p card -r 600
+```
+
+The scan waits (up to `--wait` seconds, default 60) for a document to be inserted.
+
+| Option | Default | |
+|---|---|---|
+| `-o, --output` | `scan.pdf` | `.pdf` (multi-page), `.png`, `.jpg`, `.tiff` (one file per page: `name-1.png` …) |
+| `-r, --resolution` | 300 | 200, 300, 400, 600 dpi. Long documents (over 14") need ≤ 300 dpi |
+| `-m, --mode` | color | `color`, `gray`, `bw` |
+| `-p, --paper` | auto | `auto` (any size, cropped), `a4`, `a5`, `a6`, `letter`, `legal`, `card`, or `WxH` in mm, e.g. `80x300` |
+| `--no-crop` | | keep the full 8.5"-wide image in auto mode |
+| `--crop-threshold` | 40 | raise it if dark backing streaks are kept, lower it for grey or dark paper |
+| `-n, --pages` / `--batch` | 1 | several sheets into one PDF |
+| `-v` / `-vv` / `-vvv` | | info / debug / full protocol trace |
+
+## Notes
+
+* **USB permissions:** the `.deb` installs a udev rule. Otherwise, if `es60w list` finds the scanner
+  but scanning fails with "permission denied", copy `packaging/60-es60w.rules` to
+  `/etc/udev/rules.d/` and replug the scanner.
+* **Wi-Fi:** the scanner must be on the same network. Only one computer can use it at a time.
+* **Vertical lines in scans** come from dust on the scanner glass. Clean the glass.
+* If a scan is interrupted, the next run resets the scanner session automatically.
+* Scanner user authentication is not supported.
+
+## Development
+
+```
+src/transport.rs        USB (bulk) and network ("IS" packets on TCP 1865)
+src/esci2.rs            ESC/I-2 framing, token codec, command sequencing
+src/scanner.rs          INFO/CAPA, parameters, scan loop, page assembly, progress events
+src/crop.rs             automatic document cropping
+src/output.rs           PNG/JPEG/TIFF and a minimal multi-page PDF writer
+src/main.rs             command-line tool
+src/bin/es60w-gui.rs    desktop application (egui)
+packaging/              .desktop entry, icons, udev rule, AppImage script
+.github/workflows/      CI (fmt, clippy, tests, packages) and tagged releases
+```
+
+To release, bump `version` in `Cargo.toml`, then tag and push: `git tag v0.1.0 && git push --tags`.
+The release workflow builds the `.deb`, AppImage and tarball and attaches them to a GitHub release.
+
+Tested against an ES-60W (firmware "ADF 1.21") over USB and Wi-Fi.

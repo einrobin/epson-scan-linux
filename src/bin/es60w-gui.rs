@@ -1,0 +1,604 @@
+//! es60w-gui — desktop application for the Epson ES-60W.
+
+use eframe::egui;
+use es60w::output::{self, OutFormat};
+use es60w::scanner::{ColorMode, Event, PaperSize, ScanSettings, Transfer};
+use es60w::{Connection, crop};
+use image::DynamicImage;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
+
+const APP_ID: &str = "es60w";
+const ICON_PNG: &[u8] = include_bytes!("../../packaging/icons/es60w-256.png");
+
+fn main() -> eframe::Result {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    let icon = eframe::icon_data::from_png_bytes(ICON_PNG).unwrap_or_default();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("ES-60W Scanner")
+            .with_app_id(APP_ID)
+            .with_icon(icon)
+            .with_inner_size([1000.0, 720.0])
+            .with_min_inner_size([640.0, 420.0]),
+        ..Default::default()
+    };
+    eframe::run_native(APP_ID, options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+// ------------------------------------------------------------------ state --
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Color,
+    Gray,
+    Bw,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+#[serde(default)]
+struct Settings {
+    use_wifi: bool,
+    host: String,
+    resolution: u32,
+    mode: Mode,
+    paper: String,
+    auto_crop: bool,
+    continuous: bool,
+    wait_secs: u64,
+    last_dir: Option<PathBuf>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            use_wifi: false,
+            host: String::new(),
+            resolution: 300,
+            mode: Mode::Color,
+            paper: "auto".into(),
+            auto_crop: true,
+            continuous: false,
+            wait_secs: 30,
+            last_dir: None,
+        }
+    }
+}
+
+struct PageItem {
+    image: DynamicImage,
+    dpi: u32,
+    texture: Option<egui::TextureHandle>,
+}
+
+enum Msg {
+    Status(String),
+    Progress(usize),
+    Page(DynamicImage, u32),
+    Done(Result<usize, String>),
+    Found(Vec<String>),
+    Saved(Result<Vec<PathBuf>, String>),
+}
+
+struct App {
+    s: Settings,
+    pages: Vec<PageItem>,
+    selected: usize,
+    fit_width: bool,
+    status: String,
+    error: Option<String>,
+    busy: bool,
+    discovering: bool,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    found: Vec<String>,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let s = cc
+            .storage
+            .and_then(|st| eframe::get_value(st, eframe::APP_KEY))
+            .unwrap_or_default();
+        let (tx, rx) = channel();
+        App {
+            s,
+            pages: Vec::new(),
+            selected: 0,
+            fit_width: true,
+            status: "Ready. Press Scan, then insert a document.".into(),
+            error: None,
+            busy: false,
+            discovering: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+            tx,
+            rx,
+            found: Vec::new(),
+        }
+    }
+
+    fn connection(&self) -> Connection {
+        if self.s.use_wifi {
+            Connection::Network(self.s.host.trim().to_string())
+        } else {
+            Connection::Usb
+        }
+    }
+
+    fn scan_settings(&self) -> Result<ScanSettings, String> {
+        let paper = PaperSize::parse(&self.s.paper).map_err(|e| e.to_string())?;
+        Ok(ScanSettings {
+            resolution: self.s.resolution,
+            color: match self.s.mode {
+                Mode::Color => ColorMode::Color,
+                Mode::Gray => ColorMode::Gray,
+                Mode::Bw => ColorMode::Bw,
+            },
+            transfer: Transfer::Jpeg,
+            paper,
+            jpeg_quality: 90,
+            bw_threshold: 128,
+            crop: self.s.auto_crop.then(crop::CropParams::default),
+            dump_dir: None,
+        })
+    }
+
+    fn start_scan(&mut self, ctx: &egui::Context) {
+        if self.s.use_wifi && self.s.host.trim().is_empty() {
+            self.error = Some("Enter the scanner's IP address or press Find.".into());
+            return;
+        }
+        let settings = match self.scan_settings() {
+            Ok(s) => s,
+            Err(e) => {
+                self.error = Some(e);
+                return;
+            }
+        };
+        self.error = None;
+        self.busy = true;
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let (conn, cancel, tx, ctx) = (
+            self.connection(),
+            self.cancel.clone(),
+            self.tx.clone(),
+            ctx.clone(),
+        );
+        let (continuous, wait) = (
+            self.s.continuous,
+            Duration::from_secs(self.s.wait_secs.max(5)),
+        );
+        std::thread::spawn(move || {
+            let result = scan_worker(&conn, &settings, continuous, wait, &cancel, &tx, &ctx);
+            let _ = tx.send(Msg::Done(result.map_err(|e| format!("{e:#}"))));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_discover(&mut self, ctx: &egui::Context) {
+        self.discovering = true;
+        self.status = "Searching the network for scanners…".into();
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let mut found = Vec::new();
+            for net in es60w::local_subnets() {
+                found.extend(es60w::transport::discover_subnet(&net));
+            }
+            let _ = tx.send(Msg::Found(found));
+            ctx.request_repaint();
+        });
+    }
+
+    fn save(&mut self, ctx: &egui::Context) {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Save scan")
+            .set_file_name("scan.pdf")
+            .add_filter("PDF (all pages)", &["pdf"])
+            .add_filter("PNG", &["png"])
+            .add_filter("JPEG", &["jpg", "jpeg"])
+            .add_filter("TIFF", &["tif", "tiff"]);
+        if let Some(dir) = &self.s.last_dir {
+            dialog = dialog.set_directory(dir);
+        }
+        let pages: Vec<output::Page> = self
+            .pages
+            .iter()
+            .map(|p| output::Page {
+                image: p.image.clone(),
+                dpi: p.dpi,
+            })
+            .collect();
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        // The portal dialog blocks; keep the window responsive.
+        std::thread::spawn(move || {
+            if let Some(path) = dialog.save_file() {
+                let fmt = OutFormat::from_path(&path).unwrap_or(OutFormat::Pdf);
+                let r = output::save(&path, fmt, &pages, 90).map_err(|e| format!("{e:#}"));
+                let _ = tx.send(Msg::Saved(r));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn handle_messages(&mut self) {
+        while let Ok(m) = self.rx.try_recv() {
+            match m {
+                Msg::Status(s) => self.status = s,
+                Msg::Progress(n) => self.status = format!("Scanning… {} KiB received", n / 1024),
+                Msg::Page(image, dpi) => {
+                    self.pages.push(PageItem {
+                        image,
+                        dpi,
+                        texture: None,
+                    });
+                    self.selected = self.pages.len() - 1;
+                }
+                Msg::Done(r) => {
+                    self.busy = false;
+                    match r {
+                        Ok(n) => {
+                            self.status =
+                                format!("Done: {n} page(s) scanned. {} in total.", self.pages.len())
+                        }
+                        Err(e) if e.contains("cancelled") => self.status = "Stopped.".into(),
+                        Err(e) => {
+                            self.status = "Scan failed.".into();
+                            self.error = Some(e);
+                        }
+                    }
+                }
+                Msg::Found(list) => {
+                    self.discovering = false;
+                    self.status = match list.len() {
+                        0 => "No scanner found on the network. Is its Wi-Fi on?".into(),
+                        n => format!("Found {n} scanner(s)."),
+                    };
+                    if let Some(first) = list.first() {
+                        self.s.host = first.clone();
+                        self.s.use_wifi = true;
+                    }
+                    self.found = list;
+                }
+                Msg::Saved(r) => match r {
+                    Ok(files) => {
+                        if let Some(dir) = files.first().and_then(|f| f.parent()) {
+                            self.s.last_dir = Some(dir.to_path_buf());
+                        }
+                        self.status = format!(
+                            "Saved {}",
+                            files
+                                .iter()
+                                .map(|f| f.display().to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                    }
+                    Err(e) => self.error = Some(format!("Saving failed: {e}")),
+                },
+            }
+        }
+    }
+}
+
+fn scan_worker(
+    conn: &Connection,
+    settings: &ScanSettings,
+    continuous: bool,
+    wait: Duration,
+    cancel: &Arc<AtomicBool>,
+    tx: &Sender<Msg>,
+    ctx: &egui::Context,
+) -> anyhow::Result<usize> {
+    let send = |m: Msg| {
+        let _ = tx.send(m);
+        ctx.request_repaint();
+    };
+    send(Msg::Status("Connecting to the scanner…".into()));
+    let mut session = es60w::open_session(conn)?;
+    session.set_cancel_flag(cancel.clone());
+    {
+        let (tx, ctx) = (tx.clone(), ctx.clone());
+        session.set_events(Box::new(move |e| {
+            let m = match e {
+                Event::WaitingForPaper => Msg::Status("Insert a document into the scanner…".into()),
+                Event::Scanning => Msg::Status("Scanning…".into()),
+                Event::Receiving(n) => Msg::Progress(n),
+                Event::DoubleFeed => Msg::Status("Warning: double feed detected.".into()),
+                Event::PageDone(w, h, dpi) => Msg::Status(format!(
+                    "Page scanned: {:.0} × {:.0} mm",
+                    w as f64 / dpi as f64 * 25.4,
+                    h as f64 / dpi as f64 * 25.4
+                )),
+            };
+            let _ = tx.send(m);
+            ctx.request_repaint();
+        }));
+    }
+    let mut count = 0;
+    loop {
+        // First sheet: wait up to two minutes; later sheets: the configured pause.
+        let timeout = if count == 0 {
+            Duration::from_secs(120)
+        } else {
+            wait
+        };
+        if let Err(e) = session.wait_for_paper(timeout) {
+            if count > 0 {
+                break;
+            }
+            return Err(e);
+        }
+        for p in session.scan_sheet(settings)? {
+            send(Msg::Page(p.image, p.dpi));
+            count += 1;
+        }
+        if !continuous || cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        send(Msg::Status(format!(
+            "Insert the next sheet (stops after {} s without paper)…",
+            wait.as_secs()
+        )));
+    }
+    Ok(count)
+}
+
+fn texture_for(ctx: &egui::Context, item: &mut PageItem, idx: usize) -> egui::TextureHandle {
+    if let Some(t) = &item.texture {
+        return t.clone();
+    }
+    let max_side = ctx.input(|i| i.max_texture_side).min(4096) as u32;
+    let img = if item.image.width() > max_side || item.image.height() > max_side {
+        item.image
+            .resize(max_side, max_side, image::imageops::FilterType::Triangle)
+    } else {
+        item.image.clone()
+    };
+    let rgba = img.to_rgba8();
+    let color = egui::ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize],
+        &rgba,
+    );
+    let tex = ctx.load_texture(
+        format!("page-{idx}-{}", rgba.len()),
+        color,
+        egui::TextureOptions::LINEAR,
+    );
+    item.texture = Some(tex.clone());
+    tex
+}
+
+// --------------------------------------------------------------------- ui --
+
+impl eframe::App for App {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, eframe::APP_KEY, &self.s);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.handle_messages();
+        let ctx = ui.ctx().clone();
+
+        egui::Panel::left("settings").resizable(false).exact_size(250.0).show(ui, |ui| {
+            ui.add_space(8.0);
+            ui.heading("ES-60W");
+            ui.add_space(6.0);
+
+            ui.add_enabled_ui(!self.busy, |ui| {
+                ui.label(egui::RichText::new("Connection").strong());
+                ui.radio_value(&mut self.s.use_wifi, false, "USB");
+                ui.radio_value(&mut self.s.use_wifi, true, "Wi-Fi");
+                if self.s.use_wifi {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.s.host).hint_text("IP address").desired_width(140.0));
+                        if ui.add_enabled(!self.discovering, egui::Button::new("Find")).clicked() {
+                            self.start_discover(&ctx);
+                        }
+                    });
+                    if self.found.len() > 1 {
+                        egui::ComboBox::from_id_salt("found").selected_text(self.s.host.clone()).show_ui(ui, |ui| {
+                            for h in &self.found {
+                                ui.selectable_value(&mut self.s.host, h.clone(), h);
+                            }
+                        });
+                    }
+                }
+                ui.separator();
+
+                ui.label(egui::RichText::new("Scan settings").strong());
+                egui::Grid::new("opts").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                    ui.label("Resolution");
+                    egui::ComboBox::from_id_salt("res")
+                        .selected_text(format!("{} dpi", self.s.resolution))
+                        .show_ui(ui, |ui| {
+                            for r in [200, 300, 400, 600] {
+                                ui.selectable_value(&mut self.s.resolution, r, format!("{r} dpi"));
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("Colour");
+                    egui::ComboBox::from_id_salt("mode")
+                        .selected_text(match self.s.mode {
+                            Mode::Color => "Colour",
+                            Mode::Gray => "Grayscale",
+                            Mode::Bw => "Black & white",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.s.mode, Mode::Color, "Colour");
+                            ui.selectable_value(&mut self.s.mode, Mode::Gray, "Grayscale");
+                            ui.selectable_value(&mut self.s.mode, Mode::Bw, "Black & white");
+                        });
+                    ui.end_row();
+
+                    ui.label("Paper");
+                    egui::ComboBox::from_id_salt("paper").selected_text(paper_label(&self.s.paper)).show_ui(ui, |ui| {
+                        for p in PaperSize::PRESETS {
+                            ui.selectable_value(&mut self.s.paper, p.to_string(), paper_label(p));
+                        }
+                        let custom = !PaperSize::PRESETS.contains(&self.s.paper.as_str());
+                        if ui.selectable_label(custom, "Custom (mm)…").clicked() && !custom {
+                            self.s.paper = "80x200".into();
+                        }
+                    });
+                    ui.end_row();
+                    if !PaperSize::PRESETS.contains(&self.s.paper.as_str()) {
+                        ui.label("Size (mm)");
+                        ui.add(egui::TextEdit::singleline(&mut self.s.paper).hint_text("80x200").desired_width(90.0));
+                        ui.end_row();
+                    }
+                });
+                if self.s.paper == "auto" {
+                    ui.checkbox(&mut self.s.auto_crop, "Crop to the document");
+                    if self.s.resolution > 300 {
+                        ui.label(
+                            egui::RichText::new("Documents longer than 14\" need 300 dpi or less.")
+                                .small()
+                                .weak(),
+                        );
+                    }
+                }
+                ui.checkbox(&mut self.s.continuous, "Keep scanning sheets")
+                    .on_hover_text("After each sheet, wait for the next one until no paper is inserted for a while.");
+                if self.s.continuous {
+                    ui.horizontal(|ui| {
+                        ui.label("Stop after");
+                        ui.add(egui::DragValue::new(&mut self.s.wait_secs).range(5..=600).suffix(" s"));
+                    });
+                }
+            });
+
+            ui.add_space(10.0);
+            let big = egui::vec2(ui.available_width(), 36.0);
+            if self.busy {
+                if ui.add_sized(big, egui::Button::new("■  Stop")).clicked() {
+                    self.cancel.store(true, Ordering::Relaxed);
+                    self.status = "Stopping after the current sheet…".into();
+                }
+            } else if ui.add_sized(big, egui::Button::new(egui::RichText::new("Scan").heading())).clicked() {
+                self.start_scan(&ctx);
+            }
+            ui.add_space(4.0);
+            ui.add_enabled_ui(!self.pages.is_empty() && !self.busy, |ui| {
+                if ui.add_sized(egui::vec2(ui.available_width(), 28.0), egui::Button::new("Save…")).clicked() {
+                    self.save(&ctx);
+                }
+            });
+
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                if self.busy || self.discovering {
+                    ui.spinner();
+                }
+                ui.label(&self.status);
+            });
+            if let Some(e) = &self.error {
+                ui.add_space(4.0);
+                ui.colored_label(ui.visuals().error_fg_color, e);
+            }
+        });
+
+        egui::Panel::bottom("pages")
+            .resizable(false)
+            .exact_size(132.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(format!("{} page(s)", self.pages.len())).strong());
+                    ui.add_enabled_ui(!self.pages.is_empty(), |ui| {
+                        if ui.button("⟲ Rotate").clicked() {
+                            let p = &mut self.pages[self.selected];
+                            p.image = p.image.rotate270();
+                            p.texture = None;
+                        }
+                        if ui.button("⟳ Rotate").clicked() {
+                            let p = &mut self.pages[self.selected];
+                            p.image = p.image.rotate90();
+                            p.texture = None;
+                        }
+                        if ui.button("Remove page").clicked() {
+                            self.pages.remove(self.selected);
+                            self.selected = self.selected.min(self.pages.len().saturating_sub(1));
+                        }
+                        if ui.button("Clear all").clicked() {
+                            self.pages.clear();
+                            self.selected = 0;
+                        }
+                        ui.separator();
+                        ui.toggle_value(&mut self.fit_width, "Fit width");
+                    });
+                });
+                egui::ScrollArea::horizontal().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for i in 0..self.pages.len() {
+                            let tex = texture_for(&ctx, &mut self.pages[i], i);
+                            let size = tex.resolution_vec2();
+                            let scale = 90.0 / size.y.max(1.0);
+                            let img = egui::Image::new((tex.id(), size * scale));
+                            let resp =
+                                ui.add(egui::Button::image(img).selected(i == self.selected));
+                            if resp.clicked() {
+                                self.selected = i;
+                            }
+                        }
+                    });
+                });
+            });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            if self.pages.is_empty() {
+                ui.centered_and_justified(|ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "No pages yet.\n\nChoose USB or Wi-Fi, press Scan and insert a receipt, card or page.",
+                        )
+                        .weak(),
+                    );
+                });
+                return;
+            }
+            let i = self.selected.min(self.pages.len() - 1);
+            let tex = texture_for(&ctx, &mut self.pages[i], i);
+            let p = &self.pages[i];
+            ui.label(format!(
+                "Page {} of {} — {} × {} px, {:.0} × {:.0} mm at {} dpi",
+                i + 1,
+                self.pages.len(),
+                p.image.width(),
+                p.image.height(),
+                p.image.width() as f64 / p.dpi as f64 * 25.4,
+                p.image.height() as f64 / p.dpi as f64 * 25.4,
+                p.dpi
+            ));
+            let avail = ui.available_size();
+            let size = tex.resolution_vec2();
+            let scale = if self.fit_width {
+                (avail.x - 16.0) / size.x
+            } else {
+                ((avail.x - 16.0) / size.x).min((avail.y - 8.0) / size.y)
+            }
+            .max(0.01);
+            egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add(egui::Image::new((tex.id(), size * scale)));
+                });
+            });
+        });
+    }
+}
+
+fn paper_label(p: &str) -> String {
+    match p {
+        "auto" => "Auto (any size)".into(),
+        "a4" => "A4".into(),
+        "a5" => "A5".into(),
+        "a6" => "A6".into(),
+        "letter" => "Letter".into(),
+        "legal" => "Legal".into(),
+        "card" => "Card (85.6 × 54)".into(),
+        other => format!("{other} mm"),
+    }
+}

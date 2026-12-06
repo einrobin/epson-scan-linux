@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  check:
+    name: fmt, clippy, test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets
+
+      - name: Tests
+        run: cargo test --locked
+
+      - name: Build without the desktop app (CLI only)
+        run: cargo build --locked --no-default-features
+
+  build:
+    name: Linux desktop build
+    needs: check
+    runs-on: ubuntu-22.04 # older glibc -> binaries run on more distributions
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release --locked
+
+      - name: Smoke test
+        run: ./target/release/es60w --version
+
+      - name: Install cargo-deb
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb
+
+      - name: Debian package
+        run: cargo deb --no-build --no-strip --output target/debian/
+
+      - name: AppImage
+        run: packaging/build-appimage.sh
+
+      - name: Tarball
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          DIR=es60w-$VERSION-x86_64-linux
+          mkdir -p "$DIR"
+          cp target/release/es60w target/release/es60w-gui README.md PROTOCOL.md "$DIR/"
+          cp -r packaging "$DIR/"
+          rm -f "$DIR/packaging/build-appimage.sh"
+          tar czf "$DIR.tar.gz" "$DIR"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: es60w-linux-x86_64
+          path: |
+            target/debian/*.deb
+            target/appimage/*.AppImage
+            es60w-*-x86_64-linux.tar.gz
+          if-no-files-found: error
