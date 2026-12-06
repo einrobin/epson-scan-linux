@@ -100,6 +100,7 @@ struct App {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        cc.egui_ctx.set_fonts(fonts());
         let s = cc
             .storage
             .and_then(|st| eframe::get_value(st, eframe::APP_KEY))
@@ -509,12 +510,12 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(format!("{} page(s)", self.pages.len())).strong());
                     ui.add_enabled_ui(!self.pages.is_empty(), |ui| {
-                        if ui.button("⟲ Rotate").clicked() {
+                        if ui.button("↺ Rotate left").clicked() {
                             let p = &mut self.pages[self.selected];
                             p.image = p.image.rotate270();
                             p.texture = None;
                         }
-                        if ui.button("⟳ Rotate").clicked() {
+                        if ui.button("↻ Rotate right").clicked() {
                             let p = &mut self.pages[self.selected];
                             p.image = p.image.rotate90();
                             p.texture = None;
@@ -588,6 +589,18 @@ impl eframe::App for App {
             });
         });
     }
+}
+
+/// egui's default proportional font (Ubuntu-Light) has no arrow or shape symbols.
+/// Use the bundled Hack font as a fallback for them (↺ ↻ ■).
+fn fonts() -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional)
+        && !family.iter().any(|f| f == "Hack")
+    {
+        family.insert(1.min(family.len()), "Hack".to_owned());
+    }
+    fonts
 }
 
 fn paper_label(p: &str) -> String {
