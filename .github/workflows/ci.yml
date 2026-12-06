@@ -85,6 +85,6 @@ jobs:
           name: es60w-linux-x86_64
           path: |
             target/debian/*.deb
-            target/appimage/*.AppImage
+            target/appimage/ES-60W_Scanner-*.AppImage
             es60w-*-x86_64-linux.tar.gz
           if-no-files-found: error

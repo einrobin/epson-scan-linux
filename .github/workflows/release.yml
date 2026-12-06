@@ -59,14 +59,14 @@ jobs:
           tar czf "$DIR.tar.gz" "$DIR"
 
       - name: Checksums
-        run: sha256sum target/debian/*.deb target/appimage/*.AppImage es60w-*-x86_64-linux.tar.gz | sed 's|  .*/|  |' > SHA256SUMS
+        run: sha256sum target/debian/*.deb target/appimage/ES-60W_Scanner-*.AppImage es60w-*-x86_64-linux.tar.gz | sed 's|  .*/|  |' > SHA256SUMS
 
       - uses: actions/upload-artifact@v7
         with:
           name: es60w-release
           path: |
             target/debian/*.deb
-            target/appimage/*.AppImage
+            target/appimage/ES-60W_Scanner-*.AppImage
             es60w-*-x86_64-linux.tar.gz
             SHA256SUMS
           if-no-files-found: error
@@ -78,6 +78,6 @@ jobs:
           generate_release_notes: true
           files: |
             target/debian/*.deb
-            target/appimage/*.AppImage
+            target/appimage/ES-60W_Scanner-*.AppImage
             es60w-*-x86_64-linux.tar.gz
             SHA256SUMS

@@ -42,7 +42,10 @@ exec "$HERE/usr/bin/es60w-gui" "$@"
 EOF
 chmod 755 "$APPDIR/AppRun"
 
-TOOL="${APPIMAGETOOL:-$OUT/appimagetool-$APPIMAGETOOL_VERSION-$ARCH.AppImage}"
+# Keep the packaging tool out of the output folder.
+TOOLDIR=target/tools
+mkdir -p "$TOOLDIR"
+TOOL="${APPIMAGETOOL:-$TOOLDIR/appimagetool-$APPIMAGETOOL_VERSION-$ARCH.AppImage}"
 if [ ! -x "$TOOL" ]; then
     curl -fsSL -o "$TOOL" \
         "https://github.com/AppImage/appimagetool/releases/download/$APPIMAGETOOL_VERSION/appimagetool-$ARCH.AppImage"
