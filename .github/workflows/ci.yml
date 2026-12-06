@@ -75,7 +75,7 @@ jobs:
           VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           DIR=es60w-$VERSION-x86_64-linux
           mkdir -p "$DIR"
-          cp target/release/es60w target/release/es60w-gui README.md PROTOCOL.md "$DIR/"
+          cp target/release/es60w target/release/es60w-gui README.md PROTOCOL.md LICENSE "$DIR/"
           cp -r packaging "$DIR/"
           rm -f "$DIR/packaging/build-appimage.sh"
           tar czf "$DIR.tar.gz" "$DIR"

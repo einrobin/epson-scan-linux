@@ -3,6 +3,7 @@ name = "es60w"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
+license = "MIT"
 description = "Epson ES-60W scanning for Linux over USB and Wi-Fi, any paper size"
 readme = "README.md"
 keywords = ["scanner", "epson", "esci", "receipt", "linux"]
@@ -58,4 +59,5 @@ assets = [
     ["packaging/60-es60w.rules", "usr/lib/udev/rules.d/", "644"],
     ["README.md", "usr/share/doc/es60w/", "644"],
     ["PROTOCOL.md", "usr/share/doc/es60w/", "644"],
+    ["LICENSE", "usr/share/doc/es60w/", "644"],
 ]

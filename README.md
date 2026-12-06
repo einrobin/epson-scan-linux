@@ -95,3 +95,7 @@ To release, bump `version` in `Cargo.toml`, then tag and push: `git tag v0.1.0 &
 The release workflow builds the `.deb`, AppImage and tarball and attaches them to a GitHub release.
 
 Tested against an ES-60W (firmware "ADF 1.21") over USB and Wi-Fi.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
