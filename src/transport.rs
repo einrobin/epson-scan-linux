@@ -67,6 +67,29 @@ pub fn list_usb() -> Result<Vec<UsbDeviceSummary>> {
         .collect())
 }
 
+/// Open the first Epson ES-60W (or, if `any_epson`, the first Epson device).
+fn open_usb_device(any_epson: bool) -> Result<nusb::Device> {
+    use nusb::MaybeFuture;
+    let info = nusb::list_devices()
+        .wait()?
+        .find(|d| d.vendor_id() == EPSON_VID && (any_epson || d.product_id() == ES60W_PID))
+        .ok_or_else(|| {
+            anyhow!("no Epson ES-60W found on USB (is it switched on and plugged in?)")
+        })?;
+    log::info!(
+        "USB device {:04x}:{:04x} '{}' serial {} at bus {} addr {}",
+        info.vendor_id(),
+        info.product_id(),
+        info.product_string().unwrap_or("?"),
+        info.serial_number().unwrap_or("?"),
+        info.bus_id(),
+        info.device_address()
+    );
+    info.open().wait().context(
+        "opening USB device failed; check permissions on /dev/bus/usb (see README for a udev rule)",
+    )
+}
+
 impl UsbTransport {
     /// Open the first Epson ES-60W (or, if `any_epson`, the first Epson device).
     pub fn open(any_epson: bool) -> Result<Self> {
@@ -74,24 +97,7 @@ impl UsbTransport {
         use nusb::descriptors::TransferType;
         use nusb::transfer::Direction;
 
-        let info = nusb::list_devices()
-            .wait()?
-            .find(|d| d.vendor_id() == EPSON_VID && (any_epson || d.product_id() == ES60W_PID))
-            .ok_or_else(|| {
-                anyhow!("no Epson ES-60W found on USB (is it switched on and plugged in?)")
-            })?;
-        log::info!(
-            "USB device {:04x}:{:04x} '{}' serial {} at bus {} addr {}",
-            info.vendor_id(),
-            info.product_id(),
-            info.product_string().unwrap_or("?"),
-            info.serial_number().unwrap_or("?"),
-            info.bus_id(),
-            info.device_address()
-        );
-        let dev = info.open().wait().context(
-            "opening USB device failed; check permissions on /dev/bus/usb (see README for a udev rule)",
-        )?;
+        let dev = open_usb_device(any_epson)?;
         let cfg = dev.active_configuration()?;
         // Pick the first interface that has a bulk IN + bulk OUT pair.
         let mut found = None;
@@ -228,6 +234,72 @@ impl Transport for UsbTransport {
 
     fn is_network(&self) -> bool {
         false
+    }
+}
+
+/// The vendor interface (class FF, subclass AA, protocol 01) that carries [`crate::d4`] packets.
+pub struct UsbSetupPipe {
+    _iface: nusb::Interface,
+    ep_out: nusb::Endpoint<nusb::transfer::Bulk, nusb::transfer::Out>,
+    ep_in: nusb::Endpoint<nusb::transfer::Bulk, nusb::transfer::In>,
+}
+
+impl UsbSetupPipe {
+    pub fn open() -> Result<Self> {
+        use nusb::MaybeFuture;
+        use nusb::descriptors::TransferType;
+        use nusb::transfer::Direction;
+
+        let dev = open_usb_device(false)?;
+        let cfg = dev.active_configuration()?;
+        let alt = cfg
+            .interface_alt_settings()
+            .find(|a| (a.class(), a.subclass(), a.protocol()) == (0xff, 0xaa, 0x01))
+            .ok_or_else(|| anyhow!("the scanner has no USB setup interface"))?;
+        let bulk = |dir| {
+            alt.endpoints()
+                .find(|e| e.transfer_type() == TransferType::Bulk && e.direction() == dir)
+                .map(|e| e.address())
+                .ok_or_else(|| anyhow!("the scanner's USB setup interface has no bulk endpoints"))
+        };
+        let (ep_in, ep_out) = (bulk(Direction::In)?, bulk(Direction::Out)?);
+        let iface = dev
+            .detach_and_claim_interface(alt.interface_number())
+            .wait()
+            .context("claiming the USB setup interface failed (is another program using it?)")?;
+        Ok(UsbSetupPipe {
+            ep_out: iface.endpoint(ep_out)?,
+            ep_in: iface.endpoint(ep_in)?,
+            _iface: iface,
+        })
+    }
+}
+
+impl crate::d4::Pipe for UsbSetupPipe {
+    // No tracing here: the data can contain the Wi-Fi password.
+    fn write(&mut self, data: &[u8]) -> Result<()> {
+        let c = self
+            .ep_out
+            .transfer_blocking(data.to_vec().into(), Duration::from_secs(10));
+        c.status.map_err(|e| anyhow!("USB write failed: {e}"))?;
+        if c.actual_len != data.len() {
+            bail!("USB short write ({} of {})", c.actual_len, data.len());
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, timeout: Duration) -> Result<Vec<u8>> {
+        let len = self.ep_in.max_packet_size().max(1) * 32;
+        let c = self
+            .ep_in
+            .transfer_blocking(nusb::transfer::Buffer::new(len), timeout);
+        match c.status {
+            // A transfer cancelled on timeout can still have received something.
+            Ok(()) | Err(nusb::transfer::TransferError::Cancelled) => {
+                Ok(c.buffer[..c.actual_len].to_vec())
+            }
+            Err(e) => bail!("USB read failed: {e}"),
+        }
     }
 }
 

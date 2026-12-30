@@ -73,6 +73,22 @@ The scan waits (up to `--wait` seconds, default 60) for a document to be inserte
 | `-b, --button` | | start each sheet with the scanner's button (Wi-Fi only, see below) |
 | `-v` / `-vv` / `-vvv` | | info / debug / full protocol trace |
 
+### Connect the scanner to your Wi-Fi
+
+With the scanner switched on and connected by USB:
+
+```sh
+es60w wifi scan                     # networks the scanner can see (2.4 GHz only)
+es60w wifi join "My Network"        # asks for the password
+es60w wifi status                   # the scanner's network settings
+```
+
+Then unplug the USB cable, which takes priority over Wi-Fi, set the scanner's Wi-Fi switch to on, and
+run `es60w discover`. For a network without a password, add `--open`.
+
+In the desktop app, the same is under **Set up Wi-Fi…**. This uses the protocol of Epson's setup program
+(PROTOCOL.md, section 7). Alternatively, use WPS: see "Wi-Fi" in Epson's manual.
+
 ## Server with web page (paperless-ngx)
 
 `es60w-server` runs unattended, e.g. as a container. It keeps looking for the scanner on the network,

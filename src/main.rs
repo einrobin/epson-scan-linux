@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use es60w::scanner::{ColorMode, Event, PaperSize, ScanSettings, Transfer};
+use es60w::wifi::WifiSetup;
 use es60w::{Connection, crop, output, transport};
 
 #[derive(Parser)]
@@ -41,6 +42,9 @@ enum Cmd {
     Info,
     /// Scan document(s).
     Scan(ScanArgs),
+    /// Set up the scanner's Wi-Fi over USB.
+    #[command(subcommand)]
+    Wifi(WifiCmd),
     /// Clean the paper path: insert the cleaning sheet, the scanner feeds it through (~30 s).
     /// Diagnostics: print scanner events (button presses) and status changes.
     #[command(hide = true)]
@@ -61,6 +65,22 @@ enum Cmd {
         /// Start the cleaning cycle even if no sheet is detected.
         #[arg(long, hide = true)]
         force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum WifiCmd {
+    /// Show the scanner's network settings.
+    Status,
+    /// List the networks the scanner can see.
+    Scan,
+    /// Join a network. Asks for the password, or reads it from standard input in a pipe.
+    Join {
+        /// Network name (SSID).
+        ssid: String,
+        /// The network has no password.
+        #[arg(long)]
+        open: bool,
     },
 }
 
@@ -195,6 +215,12 @@ fn main() -> Result<()> {
             println!("Derived geometry: {:?}", s.geometry);
         }
         Cmd::Scan(a) => scan(&cli, a)?,
+        Cmd::Wifi(cmd) => {
+            if cli.net.is_some() {
+                bail!("Wi-Fi is set up over USB; connect the scanner by cable and omit --net");
+            }
+            wifi(cmd)?
+        }
         Cmd::Watch { secs, idle, raw } => {
             if *raw {
                 let mut t = es60w::connect(&connection(&cli))?;
@@ -269,6 +295,72 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn wifi(cmd: &WifiCmd) -> Result<()> {
+    let connect = || transport::UsbSetupPipe::open().map(|p| WifiSetup::new(Box::new(p)));
+    match cmd {
+        WifiCmd::Status => {
+            let s = connect()?.status()?;
+            let dhcp = match s.dhcp {
+                Some(true) => "automatic (DHCP)",
+                Some(false) => "fixed",
+                None => "",
+            };
+            for (name, value) in [
+                ("Network", s.ssid.as_str()),
+                ("Connected to", &s.connected_ssid),
+                ("IP address", &s.ip),
+                ("Addressing", dhcp),
+                ("Netmask", &s.netmask),
+                ("Gateway", &s.gateway),
+                ("MAC address", &s.mac),
+            ] {
+                println!("{name:13} {}", if value.is_empty() { "-" } else { value });
+            }
+        }
+        WifiCmd::Scan => {
+            let mut setup = connect()?;
+            eprintln!("searching (up to a minute) ...");
+            let found = setup.scan()?;
+            if found.is_empty() {
+                println!("The scanner sees no networks. It only supports 2.4 GHz.");
+            }
+            for n in found {
+                let signal = n.signal.map_or("?".into(), |s| format!("{s}/3"));
+                println!(
+                    "signal {signal:4} channel {:<3} {:13} {}",
+                    n.channel, n.security, n.ssid
+                );
+            }
+        }
+        WifiCmd::Join { ssid, open } => {
+            es60w::wifi::check_ssid(ssid)?;
+            // Before asking for the password: is the scanner there at all?
+            let mut setup = connect()?;
+            let password = if *open { None } else { Some(read_password()?) };
+            setup.join(ssid, password.as_deref())?;
+            println!(
+                "Settings saved. Now unplug the USB cable (it takes priority over Wi-Fi), make sure \
+                 the scanner's Wi-Fi switch is on, and find the scanner with: es60w discover"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn read_password() -> Result<String> {
+    use std::io::{BufRead, IsTerminal};
+    let stdin = std::io::stdin();
+    let p = if stdin.is_terminal() {
+        rpassword::prompt_password("Wi-Fi password: ")?
+    } else {
+        let mut line = String::new();
+        stdin.lock().read_line(&mut line)?;
+        line.trim_end_matches(['\r', '\n']).to_string()
+    };
+    es60w::wifi::check_password(&p)?;
+    Ok(p)
 }
 
 fn scan(cli: &Cli, a: &ScanArgs) -> Result<()> {
