@@ -3,10 +3,12 @@
 //! Protocol notes: PROTOCOL.md.
 
 pub mod crop;
+pub mod d4;
 pub mod esci2;
 pub mod output;
 pub mod scanner;
 pub mod transport;
+pub mod wifi;
 
 use anyhow::Result;
 use transport::{NetTransport, Transport, UsbTransport};

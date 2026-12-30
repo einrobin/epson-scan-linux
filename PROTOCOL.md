@@ -265,7 +265,7 @@ Asynchronous IS event codes (payload byte 0 of a type `0x90` packet): `01` start
   handshake works: the mode switch `00 00 00 1B 01 "@EJL 1284.4\n@EJL\n@EJL\n"` gets reply `C5 00`,
   Init `00 10` gets `80 00 10`, OpenChannel (17-byte form) for socket `0x21` gets `81 00`, and Credit
   gets `83 00`. Socket `0x21` carries push-scan SOAP messages (`PushScan`, `JobList`, `ScanEnd`).
-  It stayed silent on button presses.
+  It stayed silent on button presses. The same channel carries the Wi-Fi setup (section 7).
 
 ## 6. Cropping
 
@@ -277,3 +277,52 @@ A simple, robust crop:
 3. Take the widest run of marked columns. Isolated columns are sensor streaks from dust.
 4. Within those columns, mark rows the same way and take the first and last.
 5. Add a few pixels of margin.
+
+## 7. Wi-Fi setup over USB
+
+### 7.1 Channel
+
+USB interface with class `FF`, subclass `AA`, protocol `01`: IEEE 1284.4 packets,
+`[socket][socket][BE16 length incl. header][credit][control]` + payload. Control bit 0 marks the
+end of a message. Socket 0 takes commands; replies have bit 7 set and a result byte (0 = OK).
+
+```
+00 00 00 1B 01 "@EJL 1284.4\n@EJL\n@EJL\n"   → C5 00             enter packet mode
+00 10                                        → 80 00 10          Init
+09 "EPSON-XCTRL"                             → 89 00 <socket> …  GetSocketID
+01 s s FF FF 40 00 00 00 00 00               → 81 00 s s <BE16 max packet host→scanner> …  OpenChannel
+04 s s FF FF FF FF                           → 84 00 s s <BE16 credit>    ask for credit to send
+03 s s 00 01                                 → 83 00 s s                  let the scanner send a packet
+02 s s 00                                    → 82 …              CloseChannel
+08                                           → 88 00             Exit
+```
+
+Each packet on the service's socket uses up one credit. Epson's software opens and closes the
+channel for every request.
+
+### 7.2 Messages
+
+Request: `WSDConfigReq:Operation` ESC CR LF, then a SOAP 1.2 envelope. Reply: `WSDRes:000` ESC CR LF,
+then an envelope; another code means that it holds a SOAP fault. Namespaces: `wec` =
+`http://schemas.epson.net/ws/2008/07/config`, `ijcp` = `…/config-data/ijcp`; `Data` is in `…/config-data`.
+
+```xml
+<wec:GetDataRequest><wec:RequestedDataSet><wec:Name>ijcp:SSIDList</wec:Name></wec:RequestedDataSet></wec:GetDataRequest>
+<wec:SetDataRequest><Data><Group id="ijcp:SSIDScan"><d id="ijcp:SSIDScan">1</d></Group></Data></wec:SetDataRequest>
+```
+
+Replies carry the same `Data` element. `return="false"` on a `Group` or `List` means it was refused.
+
+| Group | Items |
+|---|---|
+| `NWDataInfo` | `LanMode` (1 = Wi-Fi), `IPAddressMode` (0 = DHCP, 1 = fixed), `IPAddress`, `SubnetMask`, `DefGateway`, `MACAddress`, … |
+| `WLANDataInfo` | `WlanType` (0 = access point, 1 = ad hoc), `SSIDEdit` (configured), `SSIDCurrent` (connected), `AssociationMode`, `SecurityType`, `SecurityKey` (write only), `Channel`, `SignalLevel`, … |
+| `SSIDScan` | `SSIDScan`: write 1 to search; reads 1 while searching, 2 when done |
+| `SSIDList` | list of `SSIDInfo` groups with `index` 1…: `WlanType`, `SSID`, `Channel`, `SecurityType`, `SignalLevel` (0–3) |
+| `AUTHENTICATIONDataInfo` | `AdminLock` (1 = settings need the administrator password) |
+
+`SecurityType`: 0 open, 1/2 WEP, 3/4 WPA variants, 9 = determine automatically.
+
+To join an access point, Epson's program writes `LanMode` 1 and `WlanType` 0, `SSIDEdit`,
+`AssociationMode` 0, `SecurityType` 9, `SecurityKey` (the password as plain text), `Channel` 11.
+For an open network: `SecurityType` 0 and no key.

@@ -39,6 +39,11 @@ jobs:
       - name: Tests
         run: cargo test --locked
 
+      - name: Server
+        run: |
+          cargo clippy --locked --no-default-features --features server --all-targets
+          cargo test --locked --no-default-features --features server
+
       - name: Build without the desktop app (CLI only)
         run: cargo build --locked --no-default-features
 

@@ -1,2 +1,11 @@
 /target
 .idea/
+
+# Scans and raw scanner data
+/data/
+/scan*.pdf
+*.raw
+
+# Secrets
+.env*
+*.secret.yaml

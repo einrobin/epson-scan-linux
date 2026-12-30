@@ -2,7 +2,6 @@
 
 use anyhow::{Context, Result, bail};
 use image::{DynamicImage, ImageFormat, codecs::jpeg::JpegEncoder};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -58,9 +57,42 @@ fn encode_jpeg(img: &DynamicImage, quality: u8) -> Result<(Vec<u8>, &'static str
     }
 }
 
-/// Minimal PDF writer: one page per image, each image embedded as a JPEG (DCTDecode)
-/// and scaled to its physical size.
+/// A page that is already JPEG encoded.
+pub struct JpegPage {
+    pub jpeg: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub gray: bool,
+    pub dpi: u32,
+    /// Clockwise rotation for display: 0, 90, 180 or 270.
+    pub rotation: u16,
+}
+
+impl JpegPage {
+    pub fn encode(p: &Page, quality: u8) -> Result<Self> {
+        let (jpeg, cs, _) = encode_jpeg(&p.image, quality)?;
+        Ok(JpegPage {
+            jpeg,
+            width: p.image.width(),
+            height: p.image.height(),
+            gray: cs == "/DeviceGray",
+            dpi: p.dpi,
+            rotation: 0,
+        })
+    }
+}
+
 pub fn write_pdf(path: &Path, pages: &[Page], quality: u8) -> Result<()> {
+    let pages = pages
+        .iter()
+        .map(|p| JpegPage::encode(p, quality))
+        .collect::<Result<Vec<_>>>()?;
+    std::fs::write(path, pdf_bytes(&pages)).with_context(|| format!("creating {}", path.display()))
+}
+
+/// Minimal PDF writer: one page per image, each JPEG embedded unchanged (DCTDecode)
+/// and scaled to its physical size.
+pub fn pdf_bytes(pages: &[JpegPage]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     let mut offsets: Vec<usize> = Vec::new();
     out.extend_from_slice(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n");
@@ -82,13 +114,17 @@ pub fn write_pdf(path: &Path, pages: &[Page], quality: u8) -> Result<()> {
         format!("<< /Type /Pages /Kids [{}] /Count {n} >>", kids.join(" ")).as_bytes(),
     );
     for (i, p) in pages.iter().enumerate() {
-        let (jpeg, cs, _) = encode_jpeg(&p.image, quality)?;
-        let (w, h) = (p.image.width(), p.image.height());
+        let cs = if p.gray { "/DeviceGray" } else { "/DeviceRGB" };
+        let (w, h) = (p.width, p.height);
         let dpi = p.dpi.max(1) as f64;
         let (pw, ph) = (w as f64 * 72.0 / dpi, h as f64 * 72.0 / dpi);
         let (pid, cid, iid) = (page_obj(i), page_obj(i) + 1, page_obj(i) + 2);
+        let rotate = match p.rotation % 360 {
+            0 => String::new(),
+            r => format!(" /Rotate {r}"),
+        };
         obj(&mut out, &mut offsets, format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {pw:.2} {ph:.2}] /Contents {cid} 0 R /Resources << /XObject << /Im0 {iid} 0 R >> >> >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {pw:.2} {ph:.2}]{rotate} /Contents {cid} 0 R /Resources << /XObject << /Im0 {iid} 0 R >> >> >>"
         ).as_bytes());
         debug_assert_eq!(offsets.len(), pid);
         let content = format!("q {pw:.2} 0 0 {ph:.2} 0 0 cm /Im0 Do Q");
@@ -103,10 +139,10 @@ pub fn write_pdf(path: &Path, pages: &[Page], quality: u8) -> Result<()> {
         );
         let mut body = format!(
             "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace {cs} /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
-            jpeg.len()
+            p.jpeg.len()
         )
         .into_bytes();
-        body.extend_from_slice(&jpeg);
+        body.extend_from_slice(&p.jpeg);
         body.extend_from_slice(b"\nendstream");
         obj(&mut out, &mut offsets, &body);
     }
@@ -124,10 +160,7 @@ pub fn write_pdf(path: &Path, pages: &[Page], quality: u8) -> Result<()> {
         )
         .as_bytes(),
     );
-    std::fs::File::create(path)
-        .with_context(|| format!("creating {}", path.display()))?
-        .write_all(&out)?;
-    Ok(())
+    out
 }
 
 /// For single-image formats, page N>1 of "out.png" becomes "out-2.png" etc.

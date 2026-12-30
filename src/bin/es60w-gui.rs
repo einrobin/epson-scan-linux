@@ -3,6 +3,7 @@
 use eframe::egui;
 use es60w::output::{self, OutFormat};
 use es60w::scanner::{ColorMode, Event, PaperSize, ScanSettings, Transfer};
+use es60w::wifi::{Network, Security, WifiSetup};
 use es60w::{Connection, crop};
 use image::DynamicImage;
 use std::path::PathBuf;
@@ -84,6 +85,23 @@ enum Msg {
     Found(Vec<String>),
     Saved(Result<Vec<PathBuf>, String>),
     CleanDone(Result<(), String>),
+    Networks(Result<Vec<Network>, String>),
+    Joined(Result<(), String>),
+}
+
+/// The Wi-Fi setup window. The password is never stored.
+#[derive(Default)]
+struct WifiWindow {
+    open: bool,
+    busy: bool,
+    networks: Vec<Network>,
+    ssid: String,
+    password: String,
+    show_password: bool,
+    no_password: bool,
+    status: String,
+    error: Option<String>,
+    joined: bool,
 }
 
 struct App {
@@ -99,6 +117,7 @@ struct App {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     found: Vec<String>,
+    wifi: WifiWindow,
 }
 
 impl App {
@@ -122,6 +141,7 @@ impl App {
             tx,
             rx,
             found: Vec::new(),
+            wifi: WifiWindow::default(),
         }
     }
 
@@ -243,6 +263,147 @@ impl App {
         });
     }
 
+    /// Run one Wi-Fi setup step over USB in the background.
+    fn start_wifi<T: 'static>(
+        &mut self,
+        ctx: &egui::Context,
+        status: &str,
+        step: impl FnOnce(&mut WifiSetup) -> anyhow::Result<T> + Send + 'static,
+        done: fn(Result<T, String>) -> Msg,
+    ) {
+        self.wifi.busy = true;
+        self.wifi.joined = false;
+        self.wifi.error = None;
+        self.wifi.status = status.into();
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let result = es60w::transport::UsbSetupPipe::open()
+                .and_then(|p| step(&mut WifiSetup::new(Box::new(p))));
+            let _ = tx.send(done(result.map_err(|e| format!("{e:#}"))));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_network_search(&mut self, ctx: &egui::Context) {
+        self.start_wifi(
+            ctx,
+            "The scanner is searching (up to a minute)…",
+            WifiSetup::scan,
+            Msg::Networks,
+        );
+    }
+
+    fn start_join(&mut self, ctx: &egui::Context) {
+        let ssid = self.wifi.ssid.clone();
+        let password = (!self.wifi.no_password).then(|| self.wifi.password.clone());
+        self.start_wifi(
+            ctx,
+            "Saving the settings on the scanner…",
+            move |w| w.join(&ssid, password.as_deref()),
+            Msg::Joined,
+        );
+    }
+
+    fn wifi_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.wifi.open;
+        egui::Window::new("Set up the scanner's Wi-Fi")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_pos([280.0, 40.0])
+            .default_width(340.0)
+            .show(ctx, |ui| self.wifi_ui(ui));
+        self.wifi.open = open;
+    }
+
+    fn wifi_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let mut search = false;
+        let mut join = false;
+        ui.label("Connect the scanner by USB and switch it on. It only supports 2.4 GHz networks.");
+        ui.add_space(6.0);
+        let w = &mut self.wifi;
+        ui.add_enabled_ui(!w.busy && !self.busy, |ui| {
+            search = ui.button("Search for networks").clicked();
+            if !w.networks.is_empty() {
+                egui::ScrollArea::vertical()
+                    .max_height(150.0)
+                    .show(ui, |ui| {
+                        for n in &w.networks {
+                            let signal = n
+                                .signal
+                                .map_or(String::new(), |s| format!(", signal {s}/3"));
+                            let text = format!("{}  ({}{signal})", n.ssid, n.security);
+                            if ui.selectable_label(w.ssid == n.ssid, text).clicked() {
+                                w.ssid = n.ssid.clone();
+                                w.no_password = n.security == Security::Open;
+                            }
+                        }
+                    });
+            }
+            ui.add_space(6.0);
+            egui::Grid::new("wifi")
+                .num_columns(2)
+                .spacing([8.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Network");
+                    ui.add(egui::TextEdit::singleline(&mut w.ssid).desired_width(220.0));
+                    ui.end_row();
+                    if !w.no_password {
+                        ui.label("Password");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut w.password)
+                                .password(!w.show_password)
+                                .desired_width(220.0),
+                        );
+                        ui.end_row();
+                    }
+                });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut w.no_password, "No password");
+                ui.add_enabled(
+                    !w.no_password,
+                    egui::Checkbox::new(&mut w.show_password, "Show password"),
+                );
+            });
+            ui.add_space(6.0);
+            let problem = es60w::wifi::check_ssid(&w.ssid).and_then(|()| match w.no_password {
+                true => Ok(()),
+                false => es60w::wifi::check_password(&w.password),
+            });
+            let button = ui.add_enabled(problem.is_ok(), egui::Button::new("Join"));
+            join = button.clicked();
+            if let Err(e) = problem {
+                button.on_disabled_hover_text(e.to_string());
+            }
+        });
+        if !w.status.is_empty() {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if w.busy {
+                    ui.spinner();
+                }
+                ui.label(&w.status);
+            });
+        }
+        if let Some(e) = &w.error {
+            ui.colored_label(ui.visuals().error_fg_color, e);
+        }
+        let find = w.joined
+            && ui
+                .add_enabled(!self.discovering, egui::Button::new("Find scanner"))
+                .clicked();
+        if find {
+            self.start_discover(&ctx);
+        }
+        if search {
+            self.start_network_search(&ctx);
+        }
+        if join {
+            self.start_join(&ctx);
+        }
+    }
+
     fn save(&mut self, ctx: &egui::Context) {
         let mut dialog = rfd::FileDialog::new()
             .set_title("Save scan")
@@ -325,6 +486,35 @@ impl App {
                             self.status = "Cleaning failed.".into();
                             self.error = Some(e);
                         }
+                    }
+                }
+                Msg::Networks(r) => {
+                    self.wifi.busy = false;
+                    self.wifi.status.clear();
+                    match r {
+                        Ok(list) => {
+                            if list.is_empty() {
+                                self.wifi.status = "The scanner sees no networks.".into();
+                            }
+                            self.wifi.networks = list;
+                        }
+                        Err(e) => self.wifi.error = Some(e),
+                    }
+                }
+                Msg::Joined(r) => {
+                    self.wifi.busy = false;
+                    self.wifi.status.clear();
+                    match r {
+                        Ok(()) => {
+                            self.wifi.password.clear();
+                            self.wifi.joined = true;
+                            self.wifi.status =
+                                "Saved. Now unplug the USB cable (it takes priority \
+                                                over Wi-Fi), make sure the scanner's Wi-Fi switch \
+                                                is on, wait a moment and press Find scanner."
+                                    .into();
+                        }
+                        Err(e) => self.wifi.error = Some(e),
                     }
                 }
                 Msg::Saved(r) => match r {
@@ -497,13 +687,14 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.handle_messages();
         let ctx = ui.ctx().clone();
+        self.wifi_window(&ctx);
 
         egui::Panel::left("settings").resizable(false).exact_size(250.0).show(ui, |ui| {
             ui.add_space(8.0);
             ui.heading("ES-60W");
             ui.add_space(6.0);
 
-            ui.add_enabled_ui(!self.busy, |ui| {
+            ui.add_enabled_ui(!self.busy && !self.wifi.busy, |ui| {
                 ui.label(egui::RichText::new("Connection").strong());
                 ui.radio_value(&mut self.s.use_wifi, false, "USB");
                 ui.radio_value(&mut self.s.use_wifi, true, "Wi-Fi");
@@ -521,6 +712,9 @@ impl eframe::App for App {
                             }
                         });
                     }
+                }
+                if ui.button("Set up Wi-Fi…").clicked() {
+                    self.wifi.open = true;
                 }
                 ui.separator();
 
@@ -610,12 +804,11 @@ impl eframe::App for App {
                     self.status = "Stopping after the current sheet…".into();
                 }
             } else if ui
-                .add_sized(
-                    big,
-                    egui::Button::new(
-                        egui::RichText::new(if self.s.use_button { "Listen for button" } else { "Scan" }).heading(),
-                    ),
-                )
+                .add_enabled_ui(!self.wifi.busy, |ui| {
+                    let label = if self.s.use_button { "Listen for button" } else { "Scan" };
+                    ui.add_sized(big, egui::Button::new(egui::RichText::new(label).heading()))
+                })
+                .inner
                 .clicked()
             {
                 self.start_scan(&ctx);
@@ -638,7 +831,7 @@ impl eframe::App for App {
                     .small(),
                 );
                 if ui
-                    .add_enabled(!self.busy, egui::Button::new("Clean scanner"))
+                    .add_enabled(!self.busy && !self.wifi.busy, egui::Button::new("Clean scanner"))
                     .clicked()
                 {
                     self.start_clean(&ctx);
