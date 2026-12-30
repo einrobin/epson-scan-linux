@@ -73,6 +73,33 @@ The scan waits (up to `--wait` seconds, default 60) for a document to be inserte
 | `-b, --button` | | start each sheet with the scanner's button (Wi-Fi only, see below) |
 | `-v` / `-vv` / `-vvv` | | info / debug / full protocol trace |
 
+## Server with web page (paperless-ngx)
+
+`es60w-server` runs unattended, e.g. as a container. It keeps looking for the scanner on the network,
+connects when it is switched on, and collects a sheet per button press (or per inserted sheet). On its
+web page you arrange the pages into PDFs (combine, split, reorder, rotate, delete) and upload them to
+[paperless-ngx](https://docs.paperless-ngx.com). Optionally, untouched scans are uploaded by themselves.
+
+```sh
+podman run -p 8080:8080 -v scans:/data -e SCANNER_SUBNETS=192.168.1 \
+  -e PAPERLESS_URL=https://paperless.example.org -e PAPERLESS_TOKEN=... \
+  ghcr.io/einrobin/es60w-server:latest
+```
+
+| Variable | Default | |
+|---|---|---|
+| `SCANNER_CONNECTION` | `wifi` | or `usb`: scans then always start on inserting paper, and a container needs `/dev/bus/usb` |
+| `SCANNER_SUBNETS` | this machine's /24 | prefixes to search, e.g. `192.168.1`; needed in containers |
+| `SCANNER_HOST` | | fixed address instead of searching |
+| `PAPERLESS_URL`, `PAPERLESS_TOKEN` | | without them, scans are only collected |
+| `DATA_DIR` | `data` | scans and their arrangement |
+| `DEFAULT_SETTINGS` | | JSON with the page's settings until they are changed there: `trigger`, `resolution`, `color`, `paper`, `auto_upload_minutes`, `keep_sent_days` (0 deletes scans once paperless has them) |
+| `LISTEN` | `0.0.0.0:8080` | |
+
+**The page has no login.** Only run it in a trusted network or behind a proxy with authentication.
+While the server is connected no other computer can use the scanner; press **Pause** on the page to
+release it. Build the image yourself with `podman build -t es60w-server .`, or without a container: `cargo build --release --no-default-features --features server`.
+
 ## Notes
 
 * **USB permissions:** the `.deb` installs a udev rule. Otherwise, if `es60w list` finds the scanner
@@ -99,12 +126,14 @@ src/crop.rs             automatic document cropping
 src/output.rs           PNG/JPEG/TIFF and a minimal multi-page PDF writer
 src/main.rs             command-line tool
 src/bin/es60w-gui.rs    desktop application (egui)
+src/bin/es60w-server/   server with web page and paperless-ngx upload
 packaging/              .desktop entry, icons, udev rule, AppImage script
 .github/workflows/      CI (fmt, clippy, tests, packages) and tagged releases
 ```
 
 To release, bump `version` in `Cargo.toml`, then tag and push: `git tag v0.1.0 && git push --tags`.
-The release workflow builds the `.deb`, AppImage and tarball and attaches them to a GitHub release.
+The release workflow builds the `.deb`, AppImage and tarball and attaches them to a GitHub release,
+and publishes the server image as `ghcr.io/einrobin/es60w-server`.
 
 Tested against an ES-60W (firmware "ADF 1.21") over USB and Wi-Fi.
 

@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Scans</title>
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<header class="bar">
+  <h1>Scans</h1>
+  <div class="scanner" id="scanner" data-state="searching" role="status">
+    <span class="lamp"></span>
+    <span class="text"><b id="scanner-state">Connecting…</b> <span id="scanner-hint"></span></span>
+  </div>
+  <div class="actions">
+    <button id="scan-now" hidden>Scan now</button>
+    <button id="pause" class="quiet"></button>
+    <button id="open-settings" class="quiet">Settings</button>
+    <button id="upload-all" class="primary" hidden></button>
+  </div>
+</header>
+
+<p class="notice" id="scanner-error" hidden></p>
+<p class="notice" id="paperless-missing" hidden>Paperless is not connected yet, so scans are only collected here. Set the API token and restart.</p>
+<p class="notice" id="offline" hidden>No connection to the server. Trying again…</p>
+
+<main>
+  <div id="new-drop" class="new-drop" aria-hidden="true">Drop here for a new PDF</div>
+  <section id="board" aria-label="Documents"></section>
+  <div id="empty" class="empty" hidden>
+    <h2>No scans waiting</h2>
+    <p id="empty-hint"></p>
+  </div>
+  <section id="sent" hidden>
+    <h2>In paperless</h2>
+    <ul id="sent-list"></ul>
+    <button id="sent-more" class="quiet" hidden></button>
+  </section>
+</main>
+
+<div id="selection" class="selection" role="toolbar" aria-label="Selected pages" hidden>
+  <span id="selection-count"></span>
+  <button id="sel-combine" class="primary">Combine into one PDF</button>
+  <button id="sel-separate">One PDF per page</button>
+  <select id="sel-move" aria-label="Move to another PDF"></select>
+  <button id="sel-rotate">Rotate</button>
+  <button id="sel-delete" class="danger">Delete</button>
+  <button id="sel-clear" class="quiet">Cancel</button>
+</div>
+
+<dialog id="viewer" aria-label="Page">
+  <div class="viewer-bar">
+    <span id="viewer-title"></span>
+    <button id="view-left" aria-label="Rotate left">⟲</button>
+    <button id="view-right" aria-label="Rotate right">⟳</button>
+    <button id="view-delete" class="danger">Delete</button>
+    <button id="view-close">Close</button>
+  </div>
+  <div class="viewer-stage" id="viewer-stage"><img id="viewer-img" alt=""></div>
+  <button id="view-prev" class="nav prev" aria-label="Previous page">‹</button>
+  <button id="view-next" class="nav next" aria-label="Next page">›</button>
+</dialog>
+
+<dialog id="settings" aria-labelledby="settings-title">
+  <form method="dialog" id="settings-form">
+    <h2 id="settings-title">Settings</h2>
+    <p id="trigger-usb" hidden>Scans start as soon as paper is inserted, because the scanner does not report its button over USB.</p>
+    <label id="trigger-row">Start a scan
+      <select name="trigger">
+        <option value="button">with the button on the scanner</option>
+        <option value="paper">as soon as paper is inserted</option>
+      </select>
+    </label>
+    <div class="row">
+      <label>Resolution
+        <select name="resolution">
+          <option value="200">200 dpi</option><option value="300">300 dpi</option>
+          <option value="400">400 dpi</option><option value="600">600 dpi</option>
+        </select>
+      </label>
+      <label>Colour
+        <select name="color">
+          <option value="color">Colour</option><option value="gray">Grey</option><option value="bw">Black and white</option>
+        </select>
+      </label>
+      <label>Paper
+        <select name="paper">
+          <option value="auto">Any size</option><option value="a4">A4</option><option value="a5">A5</option>
+          <option value="a6">A6</option><option value="card">Card</option><option value="letter">Letter</option><option value="legal">Legal</option>
+        </select>
+      </label>
+    </div>
+    <label>Upload by itself
+      <select name="auto_upload_minutes">
+        <option value="0">never, I press upload</option><option value="5">5 minutes after the scan</option>
+        <option value="15">15 minutes after the scan</option><option value="60">1 hour after the scan</option>
+        <option value="1440">1 day after the scan</option>
+      </select>
+      <small>Only documents you have not edited.</small>
+    </label>
+    <label>Keep uploaded scans here
+      <select name="keep_sent_days">
+        <option value="0">not at all, delete them once paperless has them</option><option value="1">1 day</option><option value="7">7 days</option><option value="30">30 days</option><option value="365">1 year</option>
+      </select>
+    </label>
+    <div class="buttons"><button value="cancel" class="quiet" formnovalidate>Cancel</button><button value="save" class="primary">Save</button></div>
+  </form>
+</dialog>
+
+<div id="toast" class="toast" role="status" hidden><span id="toast-text"></span><button id="toast-undo" hidden>Undo</button></div>
+</body>
+</html>

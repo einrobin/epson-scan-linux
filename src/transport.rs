@@ -278,6 +278,13 @@ impl NetTransport {
                 format!("cannot connect to scanner at {addr} (is Wi-Fi on and the IP right?)")
             })?;
         sock.set_nodelay(true)?;
+        // Notice within ~25 s that the scanner was switched off: an idle session (waiting for
+        // the button) would otherwise look alive until the next keep-alive packet times out.
+        let ka = socket2::TcpKeepalive::new()
+            .with_time(Duration::from_secs(10))
+            .with_interval(Duration::from_secs(5))
+            .with_retries(3);
+        socket2::SockRef::from(&sock).set_tcp_keepalive(&ka)?;
         sock.set_read_timeout(Some(Duration::from_secs(60)))?;
         let mut t = NetTransport {
             sock,
@@ -419,14 +426,8 @@ impl Transport for NetTransport {
         match peeked {
             Ok(0) => bail!("the scanner closed the network connection"),
             Ok(_) => {}
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                return Ok(None);
-            }
+            // An elapsed read timeout is EAGAIN on Linux; ETIMEDOUT means the connection is dead.
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
             Err(e) => return Err(e.into()),
         }
         let p = self.recv_packet()?;

@@ -13,6 +13,7 @@ default-run = "es60w"
 [features]
 default = ["gui"]
 gui = ["dep:eframe", "dep:rfd", "dep:serde"]
+server = ["dep:axum", "dep:jiff", "dep:serde", "dep:serde_json", "dep:tokio", "dep:ureq"]
 
 [[bin]]
 name = "es60w"
@@ -23,6 +24,11 @@ name = "es60w-gui"
 path = "src/bin/es60w-gui.rs"
 required-features = ["gui"]
 
+[[bin]]
+name = "es60w-server"
+path = "src/bin/es60w-server/main.rs"
+required-features = ["server"]
+
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
@@ -30,10 +36,17 @@ env_logger = "0.11.12"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "tiff"] }
 log = "0.4.35"
 nusb = { version = "0.2.9", default-features = false }
+socket2 = { version = "0.6.7", features = ["all"] }
 
 eframe = { version = "0.38.0", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "accesskit", "persistence"], optional = true }
 rfd = { version = "0.18.0", optional = true }
 serde = { version = "1.0.229", features = ["derive"], optional = true }
+
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"], optional = true }
+jiff = { version = "0.2", optional = true }
+serde_json = { version = "1.0", optional = true }
+tokio = { version = "1.54", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"], optional = true }
+ureq = { version = "3.6", optional = true }
 
 [profile.release]
 lto = "thin"
